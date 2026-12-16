@@ -39,7 +39,8 @@ function fakeRes() {
   return res;
 }
 
-const req = (key = 'abc') => ({ method: 'POST', path: '/api/v1/policies', headers: { 'idempotency-key': key } }) as any;
+const req = (key = 'abc', originalUrl?: string) =>
+  ({ method: 'POST', path: '/api/v1/policies', originalUrl, headers: { 'idempotency-key': key } }) as any;
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 describe('IdempotencyMiddleware', () => {
@@ -162,5 +163,36 @@ describe('IdempotencyMiddleware', () => {
     await tick(10);
 
     expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  describe('query string in the idempotency key', () => {
+    const run = async (redis: ReturnType<typeof fakeRedis>, url: string, body: unknown) => {
+      const mw = new IdempotencyMiddleware(redis as any);
+      const res = fakeRes();
+      const next = jest.fn(() => res.status(200).json(body));
+      mw.use(req('abc', url), res, next);
+      await tick(20);
+      return { res, next };
+    };
+
+    it('does not replay a response across different query strings of the same path', async () => {
+      const redis = fakeRedis();
+      await run(redis, '/api/v1/policies?page=1', { page: 1 });
+      const { res, next } = await run(redis, '/api/v1/policies?page=2', { page: 2 });
+
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.body).toEqual({ page: 2 });
+      expect(res.headers['X-Idempotent-Replayed']).toBeUndefined();
+    });
+
+    it('replays when the same params arrive in a different order', async () => {
+      const redis = fakeRedis();
+      await run(redis, '/api/v1/policies?a=1&b=2', { ok: true });
+      const { res, next } = await run(redis, '/api/v1/policies?b=2&a=1', { ok: false });
+
+      expect(next).not.toHaveBeenCalled();
+      expect(res.body).toEqual({ ok: true });
+      expect(res.headers['X-Idempotent-Replayed']).toBe('true');
+    });
   });
 });
