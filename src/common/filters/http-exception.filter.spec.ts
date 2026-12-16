@@ -546,6 +546,148 @@ describe('GlobalExceptionFilter', () => {
     });
   });
 
+  describe('retryAfter, BigInt serialization, and remaining Prisma codes (#925)', () => {
+    it('extracts retryAfter from 429 throttle responses', () => {
+      const host = mockHost('GET', '/api/v1/auth/challenge');
+      const throttleError = new HttpException(
+        { statusCode: 429, message: 'Too many requests', retryAfter: 42 },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+
+      filter.catch(throttleError, host);
+
+      expect(res.status).toHaveBeenCalledWith(429);
+      const body = json.mock.calls[0][0];
+      expect(body.retryAfter).toBe(42);
+    });
+
+    it('omits retryAfter for non-429 responses', () => {
+      const host = mockHost('GET', '/api/v1/policies');
+      const error = new HttpException('Not found', HttpStatus.NOT_FOUND);
+
+      filter.catch(error, host);
+
+      const body = json.mock.calls[0][0];
+      expect(body.retryAfter).toBeUndefined();
+    });
+
+    it('serializes BigInt values in error responses without throwing', () => {
+      const host = mockHost('POST', '/api/v1/claims');
+      const error = new HttpException(
+        {
+          statusCode: 400,
+          message: ['amount must be an integer'],
+          received: BigInt('9007199254740993'),
+        },
+        HttpStatus.BAD_REQUEST,
+      );
+
+      filter.catch(error, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      const body = json.mock.calls[0][0];
+      expect(body.status).toBe(400);
+      // BigInt must not crash JSON.stringify inside the filter
+      expect(body.detail).toBe('amount must be an integer');
+    });
+
+    it('P2005 invalid value maps to 400', () => {
+      const host = mockHost('POST', '/api/v1/policies');
+      const err = new Prisma.PrismaClientKnownRequestError('Invalid value', {
+        code: 'P2005',
+        clientVersion: '6.0.0',
+      });
+
+      filter.catch(err, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(json.mock.calls[0][0].detail).toBe('The provided value is invalid for the field type.');
+    });
+
+    it('P2006 invalid value maps to 400', () => {
+      const host = mockHost('POST', '/api/v1/policies');
+      const err = new Prisma.PrismaClientKnownRequestError('Invalid value', {
+        code: 'P2006',
+        clientVersion: '6.0.0',
+      });
+
+      filter.catch(err, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(json.mock.calls[0][0].detail).toBe('The provided value is not valid.');
+    });
+
+    it('P2012 missing required value maps to 400', () => {
+      const host = mockHost('POST', '/api/v1/policies');
+      const err = new Prisma.PrismaClientKnownRequestError('Missing required value', {
+        code: 'P2012',
+        clientVersion: '6.0.0',
+      });
+
+      filter.catch(err, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(json.mock.calls[0][0].detail).toBe('A required field was missing.');
+    });
+
+    it('P2013 missing required argument maps to 400', () => {
+      const host = mockHost('POST', '/api/v1/policies');
+      const err = new Prisma.PrismaClientKnownRequestError('Missing required argument', {
+        code: 'P2013',
+        clientVersion: '6.0.0',
+      });
+
+      filter.catch(err, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(json.mock.calls[0][0].detail).toBe('A required field was missing.');
+    });
+
+    it('P2016 invalid query parameters map to 400', () => {
+      const host = mockHost('GET', '/api/v1/policies');
+      const err = new Prisma.PrismaClientKnownRequestError('Invalid query', {
+        code: 'P2016',
+        clientVersion: '6.0.0',
+      });
+
+      filter.catch(err, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(json.mock.calls[0][0].detail).toBe('Invalid query parameters provided.');
+    });
+
+    it('P2017 disconnected records map to 400', () => {
+      const host = mockHost('POST', '/api/v1/claims');
+      const err = new Prisma.PrismaClientKnownRequestError('Records not connected', {
+        code: 'P2017',
+        clientVersion: '6.0.0',
+      });
+
+      filter.catch(err, host);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(json.mock.calls[0][0].detail).toBe('The related records are not connected.');
+    });
+
+    it('scrubs connection strings from Prisma meta in logs', () => {
+      const host = mockHost('GET', '/api/v1/policies');
+      const err = new Prisma.PrismaClientKnownRequestError('boom', {
+        code: 'P2025',
+        clientVersion: '6.0.0',
+        meta: {
+          database_url: 'postgresql://admin:s3cr3t@db.prod.internal:5432/parashield',
+        },
+      });
+
+      filter.catch(err, host);
+
+      const logged = logger.warn.mock.calls[0][0] as string;
+      expect(logged).not.toContain('s3cr3t');
+      expect(logged).not.toContain('admin:');
+      expect(logged).toContain('postgres://***:***@');
+    });
+  });
+
   describe('Logging and edge cases', () => {
     it('logs error level with stack trace for 5xx errors', () => {
       const host = mockHost('PUT', '/update');

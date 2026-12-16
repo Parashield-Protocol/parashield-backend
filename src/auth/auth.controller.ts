@@ -83,9 +83,15 @@ export class AuthController {
       if (failures === 1) {
         await this.redis.expire(lockoutKey, baseLockoutSeconds);
       }
-      if (failures === maxFailedAttempts) {
-        const level = await this.redis.incr(levelKey);
-        await this.redis.expire(levelKey, LOCKOUT_LEVEL_DECAY_SECONDS);
+      // #968 — fire on >= so a skipped exact value still arms the lockout.
+      // Level bumps only when the threshold is first reached so later
+      // failures in the same window cannot stack progressive backoff.
+      if (failures >= maxFailedAttempts) {
+        let level = 1;
+        if (failures === maxFailedAttempts) {
+          level = await this.redis.incr(levelKey);
+          await this.redis.expire(levelKey, LOCKOUT_LEVEL_DECAY_SECONDS);
+        }
         const duration = computeLockoutDurationSeconds(baseLockoutSeconds, level);
         await this.redis.expire(lockoutKey, duration);
         this.logger.warn(
@@ -153,16 +159,36 @@ export class AuthController {
       throw new BadRequestException('Invalid or missing Stellar wallet address');
     }
 
+    // #967 — return an existing unexpired nonce instead of overwriting it, so
+    // a client that already signed the first challenge is not invalidated.
+    const key = `auth:nonce:${wallet}`;
+    const existing = await this.redis.get(key);
+    if (existing) {
+      return {
+        success: true,
+        data: existing,
+      };
+    }
+
     // Generate a secure, cryptographically random nonce (32 bytes = 64 hex characters)
     const nonce = crypto.randomBytes(32).toString('hex');
     const ttlSeconds = parseInt(
       this.configService?.get<string>('AUTH_NONCE_TTL_SECONDS') ?? `${DEFAULT_NONCE_TTL_SECONDS}`,
       10,
     );
-    const key = `auth:nonce:${wallet}`;
 
-    // Store in Redis with TTL bound to the specific wallet address
-    await this.redis.set(key, nonce, 'EX', ttlSeconds);
+    // SET NX so a concurrent challenge request cannot clobber a live nonce
+    const result = await this.redis.set(key, nonce, 'EX', ttlSeconds, 'NX');
+    if (result !== 'OK') {
+      const winner = await this.redis.get(key);
+      if (winner) {
+        return {
+          success: true,
+          data: winner,
+        };
+      }
+      throw new BadRequestException('Failed to issue challenge');
+    }
 
     // Also mirror to DB for backward compatibility if prisma is configured
     if (this.prisma?.authChallenge) {
