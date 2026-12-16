@@ -185,6 +185,15 @@ describe('IdempotencyMiddleware', () => {
       expect(res.headers['X-Idempotent-Replayed']).toBeUndefined();
     });
 
+    it('keeps everything after the first "?" so a second "?" in the query still distinguishes requests', async () => {
+      const redis = fakeRedis();
+      await run(redis, '/api/v1/policies?a=1?b=2', { v: 2 });
+      const { res, next } = await run(redis, '/api/v1/policies?a=1?b=3', { v: 3 });
+
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.body).toEqual({ v: 3 });
+    });
+
     it('replays when the same params arrive in a different order', async () => {
       const redis = fakeRedis();
       await run(redis, '/api/v1/policies?a=1&b=2', { ok: true });
