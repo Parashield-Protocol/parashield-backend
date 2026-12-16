@@ -180,13 +180,10 @@ export class ClaimsController {
   @ApiErrorResponse(403, 'Claim belongs to a different wallet.', undefined, 'Claim belongs to a different wallet')
   @ApiErrorResponse(404, 'No claim found for the given ID.', undefined, 'Claim not found')
   async getClaim(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
-    const claim = await this.claims.getClaim(id);
+    const authedWallet = req.user?.walletAddress || req.wallet;
+    const claim = await this.claims.getClaim(id, authedWallet);
     if (!claim) {
       throw new NotFoundException({ message: 'Claim not found', errorCode: ErrorCode.CLAIM_NOT_FOUND });
-    }
-    const authedWallet = req.user?.walletAddress || req.wallet;
-    if (claim.claimant !== authedWallet) {
-      throw new ForbiddenException({ message: 'Claim belongs to a different wallet', errorCode: ErrorCode.CLAIM_WALLET_MISMATCH });
     }
     return { success: true, data: claim };
   }

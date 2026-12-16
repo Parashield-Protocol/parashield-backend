@@ -75,7 +75,7 @@ export class JwtService {
     const payload: JwtPayload = { walletAddress, type: "access", jti: crypto.randomUUID() };
     const options: jwt.SignOptions = {
       algorithm: 'HS256',
-      expiresIn: '1h',
+      expiresIn: this.tokenExpiry,
       issuer: this.issuer,
       audience: this.audience,
     };
@@ -94,7 +94,7 @@ export class JwtService {
     const payload: JwtPayload = { walletAddress, type: "access", role, admin, jti: crypto.randomUUID() };
     const options: jwt.SignOptions = {
       algorithm: 'HS256',
-      expiresIn: '1h',
+      expiresIn: this.tokenExpiry,
       issuer: this.issuer,
       audience: this.audience,
     };
