@@ -1023,13 +1023,16 @@ export class ClaimsService {
     };
   }
 
-  async getClaim(claimId: string): Promise<(ClaimSummary & { policy?: PolicySummary; derivedPolicyState?: DerivedPolicyState | null }) | null> {
+  async getClaim(claimId: string, viewerWallet?: string): Promise<(ClaimSummary & { policy?: PolicySummary; derivedPolicyState?: DerivedPolicyState | null }) | null> {
     this.logger.log(`get_claim: ${claimId}`);
     const claim = await this.prisma.claim.findUnique({
       where: { id: claimId },
       include: { policy: true },
     });
     if (!claim) return null;
+    if (viewerWallet && claim.claimant !== viewerWallet) {
+      throw new ForbiddenException({ message: 'Claim belongs to a different wallet', errorCode: ErrorCode.CLAIM_WALLET_MISMATCH });
+    }
 
     let derivedPolicyState: DerivedPolicyState | null = null;
     if (this.policyStateCache) {

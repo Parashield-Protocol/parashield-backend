@@ -1,7 +1,8 @@
-import { Injectable, NestMiddleware, Logger } from '@nestjs/common';
+import { Injectable, Inject, NestMiddleware, Logger } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
 import { timingSafeEqual } from 'crypto';
 import { Keypair } from '@stellar/stellar-sdk';
+import type Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
 import { buildProblemDetails } from '../common/errors/problem-details';
 
@@ -26,7 +27,10 @@ import { buildProblemDetails } from '../common/errors/problem-details';
 export class AuthMiddleware implements NestMiddleware {
   private readonly logger = new Logger(AuthMiddleware.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject('REDIS_CLIENT') private readonly redis: Redis,
+  ) {}
 
   /** #572 — 401 responses must never be cached or replayed. */
   private unauthorized(res: Response, body: { statusCode: number; message: string }): void {
@@ -112,13 +116,21 @@ export class AuthMiddleware implements NestMiddleware {
       return;
     }
 
-    // Verify the message matches a stored, unexpired server-issued challenge
-    let challenge: { nonce: string; expiresAt: Date } | null = null;
+    // Verify the message matches a stored, unexpired server-issued challenge.
+    // #969 — Redis (`auth:nonce:`) is the authoritative nonce store (the same
+    // key /auth/login consumes); the DB row is only a fallback mirror.
+    let challenge: { nonce: string; expiresAt: Date | null } | null = null;
     try {
-      challenge = await this.prisma.authChallenge.findUnique({
-        where:  { walletAddress: address },
-        select: { nonce: true, expiresAt: true },
-      });
+      const redisNonce = await this.redis.get(`auth:nonce:${address}`);
+      if (redisNonce) {
+        // Redis TTL already guarantees the nonce has not expired.
+        challenge = { nonce: redisNonce, expiresAt: null };
+      } else {
+        challenge = await this.prisma.authChallenge.findUnique({
+          where:  { walletAddress: address },
+          select: { nonce: true, expiresAt: true },
+        });
+      }
     } catch (err) {
       // #742 — distinguish infrastructure failures (network partition, DB/Redis
       // outage) from auth failures. Infrastructure errors get 503 so clients
@@ -152,7 +164,7 @@ export class AuthMiddleware implements NestMiddleware {
       return;
     }
 
-    if (challenge.expiresAt < new Date()) {
+    if (challenge.expiresAt && challenge.expiresAt < new Date()) {
       this.logger.warn(`Header-auth rejected: challenge expired for ${this.truncateAddress(address)}`);
       await this.prisma.authChallenge.delete({ where: { walletAddress: address } }).catch(() => {});
       this.unauthorized(res, { statusCode: 401, message: 'Auth challenge expired. Request a new challenge.' });
@@ -198,7 +210,10 @@ export class AuthMiddleware implements NestMiddleware {
       return;
     }
 
-    // Invalidate the nonce (one-time use)
+    // Invalidate the nonce (one-time use) in both stores
+    await this.redis.del(`auth:nonce:${address}`).catch((err) => {
+      this.logger.warn(`Failed to delete redis nonce for ${this.truncateAddress(address)}: ${err}`);
+    });
     await this.prisma.authChallenge.delete({ where: { walletAddress: address } }).catch((err) => {
       this.logger.warn(`Failed to delete challenge for ${this.truncateAddress(address)}: ${err}`);
     });

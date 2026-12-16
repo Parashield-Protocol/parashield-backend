@@ -39,7 +39,7 @@ describe('AuthMiddleware', () => {
         delete: jest.fn().mockResolvedValue(undefined),
       },
     };
-    middleware = new AuthMiddleware(mockPrisma as unknown as PrismaService);
+    middleware = new AuthMiddleware(mockPrisma as unknown as PrismaService, { get: jest.fn().mockResolvedValue(null), del: jest.fn().mockResolvedValue(0) } as any);
   });
 
   it('passes through anonymous requests with no wallet auth headers', async () => {
