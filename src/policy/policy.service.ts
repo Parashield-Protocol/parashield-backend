@@ -113,11 +113,18 @@ export class PolicyService {
    * PolicyEngine contract's on-chain formula:
    *   premium = ceil(coverage * rate * duration / (10000 * 30))
    */
-  calculatePremium(coverageXlm: number, premiumRate: number, durationDays: number): number {
+  calculatePremium(coverageXlm: number | string, premiumRate: number, durationDays: number): number {
     // BigInt cannot overflow, but unbounded inputs make the arithmetic
     // needlessly expensive and can yield a premium that no longer fits in a
     // Number. Reject out-of-range values before converting.
-    if (!Number.isInteger(coverageXlm) || coverageXlm < 1 || coverageXlm > MAX_PREMIUM_COVERAGE_XLM) {
+    if (typeof coverageXlm === 'number' && !Number.isInteger(coverageXlm)) {
+      throw new BadRequestException(`coverageXlm must be an integer between 1 and ${MAX_PREMIUM_COVERAGE_XLM}`);
+    }
+    if (typeof coverageXlm === 'string' && !/^\d+$/.test(coverageXlm)) {
+      throw new BadRequestException(`coverageXlm must be an integer between 1 and ${MAX_PREMIUM_COVERAGE_XLM}`);
+    }
+    const coverage = BigInt(coverageXlm);
+    if (coverage < 1n || coverage > BigInt(MAX_PREMIUM_COVERAGE_XLM)) {
       throw new BadRequestException(`coverageXlm must be an integer between 1 and ${MAX_PREMIUM_COVERAGE_XLM}`);
     }
     if (!Number.isInteger(premiumRate) || premiumRate < 1 || premiumRate > MAX_PREMIUM_RATE_BPS) {
@@ -126,7 +133,7 @@ export class PolicyService {
     if (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > MAX_PREMIUM_DURATION_DAYS) {
       throw new BadRequestException(`durationDays must be an integer between 1 and ${MAX_PREMIUM_DURATION_DAYS}`);
     }
-    const numerator = BigInt(coverageXlm) * BigInt(premiumRate) * BigInt(durationDays);
+    const numerator = coverage * BigInt(premiumRate) * BigInt(durationDays);
     const denominator = BigInt(10000 * 30);
     const floored = numerator / denominator;
     const remainder = numerator % denominator;
@@ -211,14 +218,14 @@ export class PolicyService {
    * Read the available liquidity from the Risk Pool.
    * We query the USDC token contract's `balance` entry-point for the
    * POLICY_ENGINE_CONTRACT account, which holds the pooled collateral.
-   * Returns the balance as a number (in XLM-equivalent units, 7-decimal fixed point).
+   * Returns the balance as a bigint (in XLM-equivalent units, 7-decimal fixed point).
    * Returns null when the contracts are not configured, meaning "unknown —
    * skip the pool check" (#812). It used to return Infinity, which serializes
    * to `null` in JSON and so would surface as a non-number if it ever leaked
    * into a response; callers now handle the unknown case explicitly.
    * Throws an error when RPC fails to prevent invalid liquidity validation.
    */
-  async getPoolAvailableBalance(): Promise<number | null> {
+  async getPoolAvailableBalance(): Promise<bigint | null> {
     const usdcContract = this.config.get<string>('USDC_CONTRACT');
     const policyEngineContract = this.config.get<string>('POLICY_ENGINE_CONTRACT');
 
@@ -242,7 +249,7 @@ export class PolicyService {
         throw new Error('Failed to fetch pool balance: no result returned');
       }
 
-      const balance = Number(scValToNative(raw));
+      const balance = BigInt(scValToNative(raw) as bigint | string);
       this.logger.log(`Pool available balance: ${balance} (7-decimal fixed point)`);
       return balance;
     } catch (err) {
@@ -259,12 +266,18 @@ export class PolicyService {
    * are surfaced at quote time (#132).
    */
   async validateCoverage(
-    coverageXlm: number,
+    coverageXlm: number | string,
     product: ProductSummary,
     oracleKey?: string,
   ): Promise<PremiumValidationResult> {
     // #743 — Use integer comparison for monetary bounds to avoid floating-point
     // rounding errors. coverageMin/Max are string-formatted integers.
+    if (typeof coverageXlm === 'number' && !Number.isInteger(coverageXlm)) {
+      return {
+        valid: false,
+        reason: `Coverage ${coverageXlm} XLM must be an integer`,
+      };
+    }
     const min = BigInt(product.coverageMin.split('.')[0] || '0');
     const max = BigInt(product.coverageMax.split('.')[0] || '0');
     const coverage = BigInt(coverageXlm);
@@ -287,8 +300,8 @@ export class PolicyService {
     // getPoolAvailableBalance returns 7-decimal fixed point (stroops), while coverage is whole units. Compare in
     // stroops, so a 1 XLM coverage is 10,000,000 stroops and is not treated as 1 stroop (#851).
     const poolBalance = await this.getPoolAvailableBalance();
-    if (poolBalance !== null && coverage * POOL_UNITS_PER_WHOLE > BigInt(Math.trunc(poolBalance))) {
-      const poolWhole = (poolBalance / Number(POOL_UNITS_PER_WHOLE)).toFixed(7);
+    if (poolBalance !== null && coverage * POOL_UNITS_PER_WHOLE > poolBalance) {
+      const poolWhole = formatStroops(poolBalance);
       return {
         valid: false,
         reason: `Coverage ${coverageXlm} XLM exceeds the pool's available liquidity (${poolWhole} XLM)`,
@@ -566,7 +579,7 @@ export class PolicyService {
     const chainDto = {
       ...dto,
       productId:  xdrProductId,
-      coverageXlm: parseInt(xdrCoverage, 10),
+      coverageXlm: xdrCoverage as unknown as number,
       oracleKey:  xdrOracleKey,
     };
     const policy = await this.createPolicy(chainDto, sendResult.hash);
@@ -980,13 +993,16 @@ export class PolicyService {
    * can't race the cancellation -- mirrors the ACTIVE→PROCESSING gate in
    * ClaimsService.
    */
-  async cancelPolicy(policyId: string): Promise<CancellationResult> {
+  async cancelPolicy(policyId: string, authenticatedWallet: string): Promise<CancellationResult> {
     const existing = await this.prisma.policy.findUnique({
       where: { id: policyId },
       include: { _count: { select: { claims: true } } },
     });
     if (!existing) {
       throw new NotFoundException(`Policy ${policyId} not found`);
+    }
+    if (existing.policyholder !== authenticatedWallet) {
+      throw new ForbiddenException(`Wallet ${authenticatedWallet} does not own policy ${policyId}`);
     }
 
     transition(existing.status, PolicyStatus.CANCELLED);

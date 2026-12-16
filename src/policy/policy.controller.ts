@@ -410,7 +410,7 @@ export class PolicyController {
     if (policyData.policyholder !== authedWallet) {
       throw new ForbiddenException('Policy belongs to a different wallet');
     }
-    const result = await this.policy.cancelPolicy(id);
+    const result = await this.policy.cancelPolicy(id, authedWallet);
     return { success: true, data: result };
   }
 
