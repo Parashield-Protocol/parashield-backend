@@ -82,7 +82,9 @@ export class IdempotencyMiddleware implements NestMiddleware {
 
     // #996 — include the canonical (sorted) query so different query strings of
     // one path don't share a slot, while `?a=1&b=2` and `?b=2&a=1` still do.
-    const query = new URLSearchParams((req.originalUrl ?? '').split('?')[1] ?? '');
+    const url = req.originalUrl ?? '';
+    const queryStart = url.indexOf('?');
+    const query = new URLSearchParams(queryStart < 0 ? '' : url.slice(queryStart + 1));
     query.sort();
     const queryString = query.toString();
     const storeKey = `idempotency:${req.method}:${req.path}${queryString ? `?${queryString}` : ''}:${rawKey}`;
