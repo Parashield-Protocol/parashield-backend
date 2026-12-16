@@ -58,10 +58,17 @@ export interface StuckPolicyRecoverySummary {
 const DEFAULT_STUCK_PROCESSING_MINUTES = 30;
 /** Stuck policies recovered concurrently per chunk (#822). */
 const STUCK_RECOVERY_CONCURRENCY = 5;
+// Report each unconfirmed-txHash policy at most once per day so hourly recovery
+// sweeps do not re-alert the same policy every tick.
+const MANUAL_REVIEW_REPORT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 // #589 — per-wallet claim totals are cached briefly so paginated history
 // requests don't run a COUNT on every page. Entries are dropped whenever a
 // claim is created for the wallet, so the total never lags a new claim.
+// Instance-local only: this Map lives in process memory. Multi-instance deploys
+// each keep their own cache and invalidation on one pod does not clear others,
+// so a COUNT can still run on another instance. Documented single-instance
+// assumption — move to Redis with the same TTL if horizontal scaling is needed.
 const CLAIM_COUNT_CACHE_TTL_MS = 30_000;
 const CLAIM_COUNT_CACHE_MAX_ENTRIES = 1000;
 
@@ -82,6 +89,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 export class ClaimsService {
   private readonly logger = new Logger(ClaimsService.name);
   private readonly claimCountCache = new Map<string, { total: number; expiresAt: number }>();
+  private readonly manualReviewReportedAt = new Map<string, number>();
   private nextContractCallAt = 0;
 
   /** Cache key for claim counts. Normalising means every caller hits the same entry for a wallet (#850). */
@@ -215,14 +223,13 @@ export class ClaimsService {
       return 'Expired';
     }
 
-    // #258 — the worker looks ahead up to 1 hour before endTime so the Soroban
-    // tx has time to confirm, but oracle keys that aggregate a whole period
-    // (e.g. a rainfall month) may not be fully ingested until that period has
-    // actually elapsed. Evaluating the trigger against a partial reading and
-    // terminally REJECTING would be silent and irreversible. Skip without
-    // touching any state until endTime has actually passed — the next hourly
-    // tick will pick this policy back up (it's still ACTIVE with the same
-    // endTime) once the full period's data is available.
+    // #258 — evaluate only after endTime. Oracle keys that aggregate a whole
+    // period (e.g. a rainfall month) may not be fully ingested until that
+    // period has actually elapsed. Evaluating the trigger against a partial
+    // reading and terminally REJECTING would be silent and irreversible. Skip
+    // without touching any state until endTime has actually passed — the next
+    // hourly tick will pick this policy back up (it's still ACTIVE with the
+    // same endTime) once the full period's data is available.
     if (new Date() < policy.endTime) {
       this.logger.log(
         `Policy ${policyId} endTime (${policy.endTime.toISOString()}) not yet reached — deferring trigger evaluation`,
@@ -649,13 +656,17 @@ export class ClaimsService {
           }
 
           if (unconfirmedOnChain) {
-            // Left in PROCESSING on purpose (and re-reported every sweep): the
-            // PolicyStatus enum has no ERROR state to park it in, and reverting
-            // to ACTIVE would let the next scan re-invoke the contract.
+            // Left in PROCESSING on purpose: the PolicyStatus enum has no ERROR
+            // state to park it in, and reverting to ACTIVE would let the next
+            // scan re-invoke the contract. Alert at most once per day per policy.
             summary.needsManualReview++;
-            this.logger.error(
-              `Stuck policy ${policy.id} has claim ${unconfirmedOnChain.id} with unconfirmed txHash=${unconfirmedOnChain.txHash} — not retrying, manual review required`,
-            );
+            const lastReportedAt = this.manualReviewReportedAt.get(policy.id) ?? 0;
+            if (now.getTime() - lastReportedAt >= MANUAL_REVIEW_REPORT_INTERVAL_MS) {
+              this.manualReviewReportedAt.set(policy.id, now.getTime());
+              this.logger.error(
+                `Stuck policy ${policy.id} has claim ${unconfirmedOnChain.id} with unconfirmed txHash=${unconfirmedOnChain.txHash} — not retrying, manual review required`,
+              );
+            }
             return;
           }
 
@@ -730,6 +741,7 @@ export class ClaimsService {
 
   /** Manually submit a claim for a policy (initiated by policyholder). */
   async submitClaim(claimant: string, policyId: string): Promise<string> {
+    claimant = this.stellar.validateAccountAddress(claimant, 'claimant');
     this.logger.log(`submit_claim: policy=${policyId} claimant=${claimant.slice(0, 4)}...${claimant.slice(-4)}`);
 
     // Policy ids are UUIDs — reject any other format before hitting the DB.

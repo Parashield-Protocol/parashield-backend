@@ -26,8 +26,9 @@ const jitterMs = (minMs: number, maxMs: number) =>
 /**
  * ClaimsWorker — periodically scans for expiring policies and triggers auto-processing.
  *
- * Looks ahead 1 hour for policies whose endTime is approaching.
- * This gives the Soroban transaction time to confirm before the policy window closes.
+ * Scans ACTIVE policies whose endTime falls within the next hour. Trigger
+ * evaluation only runs after endTime (PendingFinalPeriod until then) so the
+ * full period's oracle data is available before any terminal decision.
  *
  * Each tick first recovers policies stuck in PROCESSING (#486) — see
  * ClaimsService.recoverStuckProcessingPolicies.
