@@ -292,7 +292,7 @@ export class AuthController {
     await this.redis.del(`auth:lockout-level:${walletAddress}`);
 
     const token = this.jwtService.sign(walletAddress);
-    this.logger.log(`Login successful: wallet=${walletAddress}`);
+    this.logger.log(`Login successful: wallet=${walletAddress.slice(0, 8)}...${walletAddress.slice(-4)}`);
 
     return {
       success: true,

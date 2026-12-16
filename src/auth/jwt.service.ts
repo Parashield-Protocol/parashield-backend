@@ -71,8 +71,8 @@ export class JwtService {
    * Sign a JWT for the given wallet address.
    * Token expires in 1 hour.
    */
-  sign(walletAddress: string): string {
-    const payload: JwtPayload = { walletAddress, type: "access", jti: crypto.randomUUID() };
+  sign(walletAddress: string, family?: string): string {
+    const payload: JwtPayload = { walletAddress, type: "access", jti: crypto.randomUUID(), ...(family ? { family } : {}) };
     const options: jwt.SignOptions = {
       algorithm: 'HS256',
       expiresIn: this.tokenExpiry,
@@ -127,6 +127,7 @@ export class JwtService {
         type: decoded.type,
         role: decoded.role,
         admin: decoded.admin,
+        family: decoded.family,
       };
     } catch (err) {
       if (err instanceof jwt.TokenExpiredError) {
@@ -146,6 +147,9 @@ export class JwtService {
     const payload = this.verify(token);
     const decoded = jwt.decode(token) as JwtPayload & { jti?: string };
     if (decoded.jti && await this.redis.exists(`jwt:revoked:${decoded.jti}`)) {
+      throw new UnauthorizedException("Token has been revoked");
+    }
+    if (decoded.family && await this.isFamilyRevoked(decoded.family)) {
       throw new UnauthorizedException("Token has been revoked");
     }
     return payload;
@@ -227,7 +231,7 @@ export class JwtService {
     }
 
     // Issue new tokens in the same family
-    const accessToken = this.sign(decoded.walletAddress);
+    const accessToken = this.sign(decoded.walletAddress, family);
     const refreshToken = this.signRefresh(decoded.walletAddress, family);
 
     return { accessToken, refreshToken };

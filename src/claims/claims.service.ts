@@ -158,19 +158,6 @@ export class ClaimsService {
       throw new ForbiddenException('Claim belongs to a different wallet');
     }
 
-    // #813 — cap the evidence stored per claim, counting earlier uploads, so
-    // repeated uploads can't grow one claim's rows without bound.
-    const stored = await this.prisma.claimEvidence.aggregate({
-      where: { claimId },
-      _sum: { size: true },
-    });
-    const storedBytes = stored._sum.size ?? 0;
-    if (storedBytes + uploadBytes > MAX_EVIDENCE_PER_CLAIM_SIZE) {
-      throw new BadRequestException(
-        `Evidence for a claim may not exceed ${MAX_EVIDENCE_PER_CLAIM_SIZE / (1024 * 1024)}MB in total.`,
-      );
-    }
-
     const evidence = files.map((file) => {
       const validation = validateEvidenceFile(file.mimetype, file.buffer);
       if (!validation.valid) {
@@ -185,8 +172,25 @@ export class ClaimsService {
       };
     });
 
-    await this.prisma.claimEvidence.createMany({ data: evidence });
-    return evidence.map(({ filename, mimeType, size }) => ({ filename, mimeType, size }));
+    // #813 — cap the evidence stored per claim, counting earlier uploads, so
+    // repeated uploads can't grow one claim's rows without bound. The aggregate
+    // check and createMany run in one SERIALIZABLE transaction so concurrent
+    // uploads cannot both pass the cap and overshoot it.
+    return financialTransaction(this.prisma, `uploadEvidence(${claimId})`, async (tx) => {
+      const stored = await tx.claimEvidence.aggregate({
+        where: { claimId },
+        _sum: { size: true },
+      });
+      const storedBytes = stored._sum.size ?? 0;
+      if (storedBytes + uploadBytes > MAX_EVIDENCE_PER_CLAIM_SIZE) {
+        throw new BadRequestException(
+          `Evidence for a claim may not exceed ${MAX_EVIDENCE_PER_CLAIM_SIZE / (1024 * 1024)}MB in total.`,
+        );
+      }
+
+      await tx.claimEvidence.createMany({ data: evidence });
+      return evidence.map(({ filename, mimeType, size }) => ({ filename, mimeType, size }));
+    });
   }
 
   // #350 — builds an auditLog.create() operation to append to a
@@ -295,7 +299,7 @@ export class ClaimsService {
     this.statusEvents.emitPolicyStatusChange(policyId, PolicyStatus.PROCESSING);
     await this.policyStateCache?.invalidate(policyId);
 
-    this.logger.log(`Processing claim for policy: id=${policy.id} holder=${policy.policyholder} coverage=${policy.coverageXlm}`);
+    this.logger.log(`Processing claim for policy: id=${policy.id} holder=${policy.policyholder.slice(0, 8)}...${policy.policyholder.slice(-4)} coverage=${policy.coverageXlm}`);
 
     this.claimCountCache.delete(this.claimCountKey(policy.policyholder));
     this.logger.log(`Claim record created: id=${claim.id} policyId=${policyId}`);
