@@ -190,7 +190,7 @@ describe("PolicyService.calculatePremium", () => {
       const { scValToNative } = jest.requireActual("@stellar/stellar-sdk") as any;
       // We can't easily round-trip a real ScVal in unit tests, so we stub
       // getPoolAvailableBalance directly
-      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(100);
+      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(100n);
 
       const result = await service.validateCoverage(101, product);
       expect(result.valid).toBe(false);
@@ -378,7 +378,7 @@ describe("PolicyService.calculatePremium", () => {
 
     beforeEach(() => {
       // Pool has infinite capacity by default in createPolicy tests
-      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(Infinity);
+      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(null);
       // createPolicy looks products up via getProductById (#336), which
       // uses findFirst rather than findMany.
       mockPrismaService.product.findFirst.mockResolvedValue(validCropProduct);
@@ -1379,7 +1379,7 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
       return Promise.resolve({});
     });
 
-    await service.cancelPolicy("policy-1");
+    await service.cancelPolicy("policy-1", "GABC");
 
     expect(mockStatusEventsService.emitPolicyStatusChange).toHaveBeenCalledWith("policy-1", "CANCELLED");
     expect(callOrder).toEqual(["update", "sse", "webhook", "audit"]);
@@ -1388,7 +1388,7 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
   it("still emits the SSE event when the audit log write fails", async () => {
     mockPrismaService.auditLog.create.mockRejectedValue(new Error("audit down"));
 
-    const result = await service.cancelPolicy("policy-1");
+    const result = await service.cancelPolicy("policy-1", "GABC");
 
     expect(mockStatusEventsService.emitPolicyStatusChange).toHaveBeenCalledWith("policy-1", "CANCELLED");
     expect(result.status).toBe("CANCELLED");
@@ -1397,7 +1397,7 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
   it("does not emit the SSE event when the atomic update matches no ACTIVE row", async () => {
     mockPrismaService.policy.updateMany.mockResolvedValue({ count: 0 });
 
-    await expect(service.cancelPolicy("policy-1")).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.cancelPolicy("policy-1", "GABC")).rejects.toBeInstanceOf(ConflictException);
     expect(mockStatusEventsService.emitPolicyStatusChange).not.toHaveBeenCalled();
     expect(mockWebhooksService.notifyPolicyStatusChange).not.toHaveBeenCalled();
   });
