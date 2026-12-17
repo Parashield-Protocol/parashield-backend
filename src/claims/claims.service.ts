@@ -1057,7 +1057,22 @@ export class ClaimsService {
     this.logger.log(`get_claim: ${claimId}`);
     const claim = await this.prisma.claim.findUnique({
       where: { id: claimId },
-      include: { policy: true },
+      // #1049 — load only the policy columns the summary uses, not the full row.
+      include: {
+        policy: {
+          select: {
+            id: true,
+            productId: true,
+            policyholder: true,
+            coverageXlm: true,
+            premiumPaid: true,
+            oracleKey: true,
+            startTime: true,
+            endTime: true,
+            status: true,
+          },
+        },
+      },
     });
     if (!claim) return null;
     if (viewerWallet && claim.claimant !== viewerWallet) {
