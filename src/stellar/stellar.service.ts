@@ -637,13 +637,13 @@ export class StellarService {
           return txResult;
         }
 
-        // DUPLICATE: the RPC reports the hash is already known to the network, so
-        // the transaction has landed or is pending from an earlier send. Treat it as
-        // confirmed instead of polling until timeout (#848). Not part of the
-        // getTransaction status union, hence the string comparison.
+        // DUPLICATE: the hash is already known to the network, but the
+        // transaction may still be PENDING. Keep polling until SUCCESS/FAILED
+        // or timeout instead of treating it as confirmed (#1043, refines #848).
         if ((txResult.status as string) === "DUPLICATE") {
-          this.logger.log(`Transaction already known (DUPLICATE): ${txHash}`);
-          return txResult;
+          this.logger.log(`Transaction already known (DUPLICATE): ${txHash} — continuing to poll`);
+          await this.sleep(POLL_INTERVAL_MS);
+          continue;
         }
 
         if (txResult.status === "FAILED") {
