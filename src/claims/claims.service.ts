@@ -392,7 +392,9 @@ export class ClaimsService {
     // for manual review and revert the atomic gate so the policy can be retried.
     let threshold: bigint;
     try {
-      threshold = parseDecimalScaled(product.threshold);
+      // #1051 — prefer the trigger snapshot taken when the policy was sold; fall back to
+      // the live product only for policies created before snapshots existed.
+      threshold = parseDecimalScaled(policy.triggerThreshold?.toString() ?? product.threshold);
     } catch {
       this.logger.error(
         `Product ${policy.productId} has non-numeric threshold "${product.threshold}" — cannot evaluate trigger for policy ${policyId}, marking claim FAILED for manual review`,
@@ -429,7 +431,7 @@ export class ClaimsService {
       await this.policyStateCache?.invalidate(policyId);
       return 'Failed';
     }
-    const comparison = product.comparison;
+    const comparison = policy.triggerComparison ?? product.comparison;
 
     // #712 — Compare the exact scaled values. Semantics are unchanged: 'LessThan'
     // triggers strictly below the threshold, otherwise strictly above; a reading
