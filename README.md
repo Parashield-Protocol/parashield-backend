@@ -646,6 +646,10 @@ src/
 
 ---
 
+## Claims worker product staleness (#1037)
+
+The claims worker loads the active-products map once per tick and reuses it for every batch. A product's threshold can therefore be up to `PRODUCTS_STALENESS_WINDOW_MS` (5 minutes) stale within a tick; the worker reloads the map once that window is exceeded. Expiring policies are processed in pages of 500 and batches of 10, which keeps a normal tick well inside the window.
+
 ## Keeper account
 
 The keeper is a Stellar account (`KEEPER_SECRET_KEY`) that signs:

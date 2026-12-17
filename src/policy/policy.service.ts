@@ -984,6 +984,28 @@ export class PolicyService {
   }
 
   /**
+   * #1041 — single audit-write path for the post-update audit rows. Retries
+   * once, then logs a distinctive AUDIT_WRITE_FAILED error with full context
+   * so a hole in the compliance trail is alertable rather than silent. It still
+   * never blocks the already-committed state change.
+   */
+  private async writeAuditLog(data: Prisma.AuditLogUncheckedCreateInput): Promise<void> {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await this.prisma.auditLog.create({ data });
+        return;
+      } catch (err) {
+        if (attempt === 2) {
+          this.logger.error(
+            `AUDIT_WRITE_FAILED entity=${data.entityType}:${data.entityId} to=${data.toStatus ?? 'n/a'} actor=${data.actor ?? 'n/a'}`,
+            err instanceof Error ? err.stack : String(err),
+          );
+        }
+      }
+    }
+  }
+
+  /**
    * Cancel an ACTIVE policy (#346). Policyholders had no way to voluntarily
    * give up coverage even though ACTIVE → CANCELLED is a defined transition.
    *
@@ -1036,15 +1058,14 @@ export class PolicyService {
     // #350 — best-effort audit write after the guarded update succeeds;
     // not folded into the update itself so the cancellation can't be
     // blocked by an audit-log write failure.
-    await this.prisma.auditLog.create({
-      data: {
-        entityType: 'Policy',
-        entityId:   policyId,
-        fromStatus: PolicyStatus.ACTIVE,
-        toStatus:   PolicyStatus.CANCELLED,
-        reason:     `Policyholder-initiated cancellation; refund owed: ${refundAmountXlm} XLM`,
-      },
-    }).catch((err) => this.logger.error(`Failed to write audit log for policy ${policyId} cancellation`, err));
+    await this.writeAuditLog({
+      entityType: 'Policy',
+      entityId:   policyId,
+      fromStatus: PolicyStatus.ACTIVE,
+      toStatus:   PolicyStatus.CANCELLED,
+      reason:     `Policyholder-initiated cancellation; refund owed: ${refundAmountXlm} XLM`,
+      actor:      authenticatedWallet,
+    });
 
     // #823 — build the response from the row we just cancelled, not a second
     // read. A concurrent change between the update and a re-read would make the
@@ -1186,16 +1207,15 @@ export class PolicyService {
       ...(isStartTimeChanged ? ['start time'] : []),
       ...(isEndTimeChanged ? ['end time'] : []),
     ];
-    await this.prisma.auditLog.create({
-      data: {
-        entityType: 'Policy',
-        entityId: id,
-        // Field updates are not status transitions (#847): record null statuses.
-        fromStatus: null,
-        toStatus: null,
-        reason: `Updated ${changes.join(' and ')} by ${actor ?? 'system'}`,
-      },
-    }).catch((err) => this.logger.error(`Failed to write audit log for policy ${id} update`, err));
+    await this.writeAuditLog({
+      entityType: 'Policy',
+      entityId: id,
+      // Field updates are not status transitions (#847): record null statuses.
+      fromStatus: null,
+      toStatus: null,
+      reason: `Updated ${changes.join(' and ')} by ${actor ?? 'system'}`,
+      actor: actor ?? 'system',
+    });
 
     return {
       id:           String(updated.id),
