@@ -302,9 +302,8 @@ export class StellarService {
             lastSentHash = sendResult.hash;
           }
           if (sendResult.status === "ERROR") {
-            throw new Error(
-              `Transaction submission failed: ${this.formatXdr(sendResult.errorResult)}`,
-            );
+            this.logger.error(`Transaction submission failed: ${this.formatXdr(sendResult.errorResult)}`);
+            throw new Error("Transaction submission failed");
           }
           // #183 — TRY_AGAIN_LATER means the RPC node's queue rejected the
           // submission outright: it was never broadcast, so waitForTransaction
@@ -536,9 +535,8 @@ export class StellarService {
       );
     }
     if (sendResult.status === "ERROR") {
-      throw new Error(
-        `Transaction submission failed: ${this.formatXdr(sendResult.errorResult)}`,
-      );
+      this.logger.error(`Transaction submission failed: ${this.formatXdr(sendResult.errorResult)}`);
+      throw new Error("Transaction submission failed");
     }
     // #183 — still TRY_AGAIN_LATER after every attempt: the transaction was
     // never broadcast. This method returns the raw send result to the caller
@@ -654,9 +652,10 @@ export class StellarService {
         }
 
         if (txResult.status === "FAILED") {
-          throw new Error(
+          this.logger.error(
             `Transaction ${txHash} failed on-chain: ${this.formatXdr(txResult.resultXdr) || "unknown error"}`,
           );
+          throw new Error(`Transaction ${txHash} failed on-chain`);
         }
 
         this.logger.log(
