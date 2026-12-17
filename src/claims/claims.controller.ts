@@ -97,7 +97,7 @@ export class ClaimsController {
   @UseInterceptors(StreamingInterceptor)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get claim history for a wallet address (query param)' })
-  @ApiQuery({ name: 'wallet', required: true, description: 'Stellar wallet address' })
+  @ApiQuery({ name: 'wallet', required: false, description: 'Optional Stellar wallet address; defaults to the wallet in the JWT identity' })
   @ApiQuery({ name: 'page', required: false, description: 'Page number (default 1)', example: 1 })
   @ApiQuery({ name: 'limit', required: false, description: 'Items per page, max 100 (default 20)', example: 20 })
   @ApiQuery({
@@ -130,8 +130,13 @@ export class ClaimsController {
     if (targetWallet !== authedWallet) {
       throw new ForbiddenException({ message: 'Wallet address does not match authenticated user', errorCode: ErrorCode.CLAIM_WALLET_MISMATCH });
     }
-    const parsedPage = page ? parseInt(page, 10) || 1 : 1;
-    const parsedLimit = limit ? parseInt(limit, 10) || 20 : 20;
+    const parsePositiveInt = (value: string | undefined, fallback: number, name: string): number => {
+      if (value === undefined) return fallback;
+      if (!/^[1-9]\d*$/.test(value)) throw new BadRequestException(`${name} must be a positive integer`);
+      return Number(value);
+    };
+    const parsedPage = parsePositiveInt(page, 1, 'page');
+    const parsedLimit = parsePositiveInt(limit, 20, 'limit');
 
     const result = cursor !== undefined
       ? await this.claims.getClaimsByWallet(targetWallet, parsedPage, parsedLimit, cursor)

@@ -102,5 +102,16 @@ export function validateEvidenceFile(
   const typeResult = validateEvidenceFileType(mimeType);
   if (!typeResult.valid) return typeResult;
 
+  // Reject common executable/script signatures even when a file is renamed
+  // with an allowed extension and MIME type.
+  const executableSignatures = [
+    [0x4d, 0x5a], // Windows PE
+    [0x7f, 0x45, 0x4c, 0x46], // ELF
+    [0x23, 0x21], // shebang script
+  ];
+  if (executableSignatures.some((signature) => signature.every((byte, i) => buffer[i] === byte))) {
+    return { valid: false, error: 'Evidence file contains an executable signature.' };
+  }
+
   return validateEvidenceMagicBytes(mimeType, buffer);
 }

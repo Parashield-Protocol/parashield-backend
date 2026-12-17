@@ -324,18 +324,19 @@ export class PolicyService {
    * Skipped when POOL_CAPACITY_XLM is not configured.
    */
   async validatePoolCapacity(coverageXlm: number): Promise<void> {
-    const poolCapacity = parseFloat(this.config.get<string>('POOL_CAPACITY_XLM') ?? '0');
-    if (poolCapacity <= 0) return;
+    const configuredCapacity = this.config.get<string>('POOL_CAPACITY_XLM');
+    const poolCapacity = configuredCapacity ? new Prisma.Decimal(configuredCapacity) : new Prisma.Decimal(0);
+    if (poolCapacity.lte(0)) return;
 
     const result = await this.prisma.policy.aggregate({
       _sum: { coverageXlm: true },
       where: { status: PolicyStatus.ACTIVE },
     });
 
-    const committed = result._sum.coverageXlm ? parseFloat(result._sum.coverageXlm.toString()) : 0;
-    const available = poolCapacity - committed;
+    const committed = result._sum.coverageXlm ?? new Prisma.Decimal(0);
+    const available = poolCapacity.minus(committed);
 
-    if (coverageXlm > available) {
+    if (new Prisma.Decimal(coverageXlm).gt(available)) {
       throw new BadRequestException(
         `Requested coverage ${coverageXlm} XLM exceeds available pool capacity of ${available.toFixed(7)} XLM`,
       );
