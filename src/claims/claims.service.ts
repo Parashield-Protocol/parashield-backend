@@ -537,17 +537,26 @@ export class ClaimsService {
     // #260 — the policy write is guarded with an expected-status WHERE (rather than
     // `where: { id }` alone) so a second status-writing path racing on this row can't
     // silently clobber it; the affected-row count is checked below.
-    const [, policyUpdateResult] = await financialBatch(this.prisma, `claim ${claim.id}`, () => [
-      this.prisma.claim.update({
-        where: { id: claim.id },
-        data:  { status: ClaimStatus.PAID, triggerMet: true, processedAt: new Date(), txHash, payoutAmount: policy.coverageXlm },
-      }),
-      this.prisma.policy.updateMany({
-        where: gatedPolicy,
-        data:  { status: transition('PROCESSING', 'CLAIMED') as PolicyStatus, version: { increment: 1 } },
-      }),
-      this.auditOp('Claim', claim.id, ClaimStatus.PROCESSING, ClaimStatus.PAID, `Payout confirmed, txHash=${txHash}`),
-    ]);
+    let policyUpdateResult: { count: number } = { count: 0 };
+    let persisted = false;
+    let persistenceError: unknown;
+    for (let attempt = 1; attempt <= 3 && !persisted; attempt += 1) {
+      try {
+        [, policyUpdateResult] = await financialBatch(this.prisma, `claim ${claim.id}`, () => [
+          this.prisma.claim.update({ where: { id: claim.id }, data: { status: ClaimStatus.PAID, triggerMet: true, processedAt: new Date(), txHash, payoutAmount: policy.coverageXlm } }),
+          this.prisma.policy.updateMany({ where: gatedPolicy, data: { status: transition('PROCESSING', 'CLAIMED') as PolicyStatus, version: { increment: 1 } } }),
+          this.auditOp('Claim', claim.id, ClaimStatus.PROCESSING, ClaimStatus.PAID, `Payout confirmed, txHash=${txHash}`),
+        ]);
+        persisted = true;
+      } catch (error) {
+        persistenceError = error;
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 100));
+      }
+    }
+    if (!persisted) {
+      this.logger.error(`On-chain payout succeeded but DB reconciliation failed for claim ${claim.id}`, persistenceError);
+      throw persistenceError;
+    }
 
     if (policyUpdateResult.count === 0) {
       this.logger.error(

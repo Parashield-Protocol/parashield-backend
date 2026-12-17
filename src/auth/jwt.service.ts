@@ -125,6 +125,7 @@ export class JwtService {
       return {
         walletAddress: decoded.walletAddress,
         type: decoded.type,
+        jti: decoded.jti,
         role: decoded.role,
         admin: decoded.admin,
         family: decoded.family,
