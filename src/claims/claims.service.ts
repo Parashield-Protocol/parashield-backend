@@ -87,6 +87,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  */
 @Injectable()
 export class ClaimsService {
+  private static readonly EVIDENCE_RETENTION_DAYS = 90;
   private readonly logger = new Logger(ClaimsService.name);
   private readonly claimCountCache = new Map<string, { total: number; expiresAt: number }>();
   private readonly manualReviewReportedAt = new Map<string, number>();
@@ -191,6 +192,13 @@ export class ClaimsService {
       await tx.claimEvidence.createMany({ data: evidence });
       return evidence.map(({ filename, mimeType, size }) => ({ filename, mimeType, size }));
     });
+  }
+
+  /** Remove binary evidence older than the configured retention window. */
+  async purgeExpiredEvidence(now = new Date()): Promise<number> {
+    const cutoff = new Date(now.getTime() - ClaimsService.EVIDENCE_RETENTION_DAYS * 86400000);
+    const result = await this.prisma.claimEvidence.deleteMany({ where: { createdAt: { lt: cutoff } } });
+    return result.count;
   }
 
   // #350 — builds an auditLog.create() operation to append to a
@@ -874,13 +882,21 @@ export class ClaimsService {
         ],
       );
       this.logger.log(`Manual claim submitted on-chain: id=${claim.id} txHash=${txHash}`);
-      await financialBatch(this.prisma, `claim ${claim.id}`, () => [
-        this.prisma.claim.update({
-          where: { id: claim.id },
-          data:  { status: ClaimStatus.PROCESSING, txHash },
-        }),
-        this.auditOp('Claim', claim.id, ClaimStatus.PENDING, ClaimStatus.PROCESSING, `Submitted on-chain, txHash=${txHash}`),
-      ]);
+      let persisted = false;
+      let persistenceError: unknown;
+      for (let attempt = 1; attempt <= 3 && !persisted; attempt += 1) {
+        try {
+          await financialBatch(this.prisma, `claim ${claim.id}`, () => [
+            this.prisma.claim.update({ where: { id: claim.id }, data: { status: ClaimStatus.PROCESSING, txHash } }),
+            this.auditOp('Claim', claim.id, ClaimStatus.PENDING, ClaimStatus.PROCESSING, `Submitted on-chain, txHash=${txHash}`),
+          ]);
+          persisted = true;
+        } catch (error) {
+          persistenceError = error;
+          if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 100));
+        }
+      }
+      if (!persisted) throw persistenceError;
       this.webhooks.notifyClaimStatusChange({
         claimId: claim.id,
         fromStatus: ClaimStatus.PENDING,

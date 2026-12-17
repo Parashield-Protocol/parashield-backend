@@ -165,6 +165,7 @@ export class DistributedLockService {
           this.logger.warn(
             `[DistributedLock] Watchdog heartbeat failed to renew lock "${key}". Lock expired — aborting task.`,
           );
+          lockLostReject?.(new Error(`Distributed lock "${key}" was lost while the task was running`));
         }
       }, extendIntervalMs);
 
