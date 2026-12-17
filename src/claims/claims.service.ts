@@ -24,7 +24,23 @@ import {
 
 // 'Rejected' = trigger evaluated and not met (claim REJECTED). 'Failed' = an error
 // path that marked the claim FAILED for manual review (#807).
-export type ClaimResult = 'Paid' | 'Rejected' | 'Failed' | 'Expired' | 'AlreadyClaimed' | 'AlreadyProcessed' | 'PolicyNotActive' | 'PendingFinalPeriod';
+//
+// CLAIM_RESULT is the single source of truth for these values (#1074):
+// consumers such as claims.worker.ts should reference CLAIM_RESULT.X
+// rather than re-typing string literals, which avoids stringly-typed
+// mismatches between worker metrics and the API.
+export const CLAIM_RESULT = {
+  Paid:               'Paid',
+  Rejected:           'Rejected',
+  Failed:             'Failed',
+  Expired:            'Expired',
+  AlreadyClaimed:     'AlreadyClaimed',
+  AlreadyProcessed:   'AlreadyProcessed',
+  PolicyNotActive:    'PolicyNotActive',
+  PendingFinalPeriod: 'PendingFinalPeriod',
+} as const;
+
+export type ClaimResult = typeof CLAIM_RESULT[keyof typeof CLAIM_RESULT];
 
 export interface ClaimSummary {
   id:             string;

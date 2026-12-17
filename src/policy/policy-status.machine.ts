@@ -18,6 +18,14 @@ import { BadRequestException } from '@nestjs/common';
  *
  * Keys mirror the Prisma PolicyStatus enum exactly (#858 — the never-used
  * ERROR state was removed; no code path could ever set it).
+ *
+ * PROCESSING timeout: a policy is not meant to stay in PROCESSING
+ * indefinitely. ClaimsService.recoverStuckProcessingPolicies() (see
+ * claims.service.ts) periodically resolves any policy whose PROCESSING
+ * status is older than CLAIMS_STUCK_PROCESSING_MINUTES (env var, default
+ * 30 — see DEFAULT_STUCK_PROCESSING_MINUTES in claims.service.ts) back to
+ * CLAIMED or ACTIVE, per the PROCESSING → CLAIMED / PROCESSING → ACTIVE
+ * transitions above.
  */
 export const VALID_TRANSITIONS: Record<string, string[]> = {
   ACTIVE:     ['EXPIRED', 'CANCELLED', 'CLAIMED', 'PROCESSING'],
