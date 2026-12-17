@@ -46,7 +46,22 @@ export function isValidOracleKeyFormat(key: string): boolean {
     
     return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
   }
-  return FLIGHT_KEY_RE.test(key);
+  const flightMatch = FLIGHT_KEY_RE.exec(key);
+  if (!flightMatch) {
+    return false;
+  }
+  // #1055 — the regex only checks digit shape, so it still accepts
+  // calendar-invalid dates like 2026-02-30 or 2026-04-31. Reject those.
+  const [year, month, day] = key.split(':')[2].split('-').map(Number);
+  return isValidCalendarDate(year, month, day);
+}
+
+const DAYS_IN_MONTH = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = month === 2 && !isLeapYear ? 28 : DAYS_IN_MONTH[month - 1];
+  return day <= maxDay;
 }
 
 export const ORACLE_KEY_FORMAT_DESCRIPTION =
