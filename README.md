@@ -37,6 +37,7 @@ ParaShield supports two authentication schemes:
 
 - **JWT bearer auth**: the primary frontend flow. Clients request `/api/v1/auth/challenge`, sign the nonce, call `/api/v1/auth/login`, then send `Authorization: Bearer <token>`. `JwtAuthGuard` verifies the token and sets `req.wallet` from the token payload.
   - `JWT_SECRET` is strictly required and validated at startup: it must be at least 32 characters long. Insecure fallbacks and placeholder values (e.g. previous dev defaults, "changeme", "secret") are rejected.
+  - `JWT_ISSUER` / `JWT_AUDIENCE` are optional and default to `parashield-api` / `parashield-clients`. Set explicit, per-service values in multi-service deployments so tokens minted for one service are rejected by another (see `.env.example`).
   - **Security Notice**: Any environment previously running on the default secret must configure a cryptographically random secret before deploying. Any tokens signed with the legacy default secret should be treated as compromised.
 - **Wallet-header auth**: a legacy request-signature flow for protected API routes. Clients send `x-wallet-address`, `x-wallet-message`, and `x-wallet-signature`; `AuthMiddleware` verifies the Stellar signature and sets `req.wallet`.
 
