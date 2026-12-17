@@ -123,3 +123,28 @@ describe('SSRF Validator (#732)', () => {
     });
   });
 });
+
+// #1063 — delivery-time validation blocks any private resolved address.
+describe('validateWebhookEndpointAtDelivery (#1063)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('blocks a hostname that resolves to a mix of public and private addresses', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const dns = require('dns').promises;
+    jest.spyOn(dns, 'resolve4').mockResolvedValue(['93.184.216.34', '10.0.0.5']);
+    jest.spyOn(dns, 'resolve6').mockRejectedValue(new Error('none'));
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { validateWebhookEndpointAtDelivery } = require('./ssrf.validator');
+    await expect(validateWebhookEndpointAtDelivery('https://example.com/hook')).rejects.toThrow(/private or internal/);
+  });
+
+  it('returns the validated addresses for a public hostname', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const dns = require('dns').promises;
+    jest.spyOn(dns, 'resolve4').mockResolvedValue(['93.184.216.34']);
+    jest.spyOn(dns, 'resolve6').mockRejectedValue(new Error('none'));
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { validateWebhookEndpointAtDelivery } = require('./ssrf.validator');
+    await expect(validateWebhookEndpointAtDelivery('https://example.com/hook')).resolves.toEqual(['93.184.216.34']);
+  });
+});
