@@ -80,6 +80,9 @@ export class ClaimsWorker {
 
   @Cron(CronExpression.EVERY_HOUR)
   async processActivePolicies(): Promise<void> {
+    await this.claims.purgeExpiredEvidence().catch((err) =>
+      this.logger.warn(`Evidence retention purge failed: ${err instanceof Error ? err.message : String(err)}`),
+    );
     const ttlMs = parseInt(
       this.configService?.get<string>('CLAIMS_WORKER_LOCK_TTL_MS') ?? '900000',
       10,
