@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
-import { InputSanitizationMiddleware, escapeHtml } from './input-sanitization.middleware';
+import { BadRequestException } from '@nestjs/common';
+import { InputSanitizationMiddleware, MAX_SANITIZE_DEPTH, escapeHtml } from './input-sanitization.middleware';
 
 describe('InputSanitizationMiddleware', () => {
   const middleware = new InputSanitizationMiddleware();
@@ -61,5 +62,26 @@ describe('escapeHtml (#485)', () => {
 
   it('returns strings without special characters unchanged', () => {
     expect(escapeHtml('GABC123 plain text')).toBe('GABC123 plain text');
+  });
+});
+
+describe('InputSanitizationMiddleware depth limit (#1062)', () => {
+  const middleware = new InputSanitizationMiddleware();
+  const nest = (levels: number): Record<string, unknown> => {
+    let value: Record<string, unknown> = { leaf: '<x>' };
+    for (let i = 0; i < levels; i++) value = { child: value };
+    return value;
+  };
+
+  it('rejects bodies nested deeper than the limit with a 400', () => {
+    const req = { body: nest(MAX_SANITIZE_DEPTH + 2) } as Request;
+    expect(() => middleware.use(req, {} as Response, jest.fn())).toThrow(BadRequestException);
+  });
+
+  it('still sanitizes bodies within the limit', () => {
+    const req = { body: nest(2) } as Request;
+    const next = jest.fn();
+    middleware.use(req, {} as Response, next);
+    expect(next).toHaveBeenCalled();
   });
 });
