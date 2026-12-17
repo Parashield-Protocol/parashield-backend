@@ -40,6 +40,12 @@ const MAX_RETRY_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 1_000;
 const WEBHOOK_TIMEOUT_MS = 8_000;
 
+// #1064 — per-endpoint circuit breaker. After this many consecutive fully-failed
+// deliveries an endpoint is paused for the cooldown, so a failing partner is not
+// hit by every queued event's retry cycle at once.
+const CIRCUIT_FAILURE_THRESHOLD = 5;
+const CIRCUIT_COOLDOWN_MS = 60_000;
+
 // #606 — AES-256-GCM parameters for encrypting webhook secrets at rest.
 // SHA-256 of WEBHOOK_SECRET_KEY always yields the 32-byte key AES-256 requires.
 const ENCRYPTION_ALGORITHM = 'aes-256-gcm';
@@ -58,6 +64,10 @@ const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 10_000;
 
 @Injectable()
 export class WebhooksService implements OnApplicationShutdown {
+  // #1064 — consecutive failed deliveries per registration, and when each circuit may close again.
+  private readonly endpointFailures = new Map<string, number>();
+  private readonly endpointPausedUntil = new Map<string, number>();
+
   private readonly logger = new Logger(WebhooksService.name);
   private readonly encryptionKey: Buffer | null;
   private readonly inFlightDeliveries = new Set<Promise<unknown>>();
@@ -367,6 +377,11 @@ export class WebhooksService implements OnApplicationShutdown {
     const secret = registration.storedSecret ? this.decryptSecret(registration.storedSecret) : undefined;
     const signature = secret ? this.signPayloadString(payloadStr, secret) : undefined;
 
+    const pausedUntil = this.endpointPausedUntil.get(registration.id) ?? 0;
+    if (Date.now() < pausedUntil) {
+      throw new Error(`Webhook ${registration.id} paused after repeated failures; skipping delivery`);
+    }
+
     for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
       if (attempt > 0) {
         const exponentialDelay = RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
@@ -385,10 +400,19 @@ export class WebhooksService implements OnApplicationShutdown {
             `Webhook ${registration.id} → ${registration.url} succeeded on attempt ${attempt}`,
           );
         }
+        this.endpointFailures.delete(registration.id);
         return;
       } catch (err) {
         lastError = err as Error;
       }
+    }
+
+    const failures = (this.endpointFailures.get(registration.id) ?? 0) + 1;
+    this.endpointFailures.set(registration.id, failures);
+    if (failures >= CIRCUIT_FAILURE_THRESHOLD) {
+      this.endpointPausedUntil.set(registration.id, Date.now() + CIRCUIT_COOLDOWN_MS);
+      this.endpointFailures.delete(registration.id);
+      this.logger.warn(`Webhook ${registration.id} paused for ${CIRCUIT_COOLDOWN_MS} ms after ${failures} consecutive failed deliveries`);
     }
 
     throw lastError!;
