@@ -642,13 +642,13 @@ export class StellarService {
           return txResult;
         }
 
-        // DUPLICATE: the RPC reports the hash is already known to the network, so
-        // the transaction has landed or is pending from an earlier send. Treat it as
-        // confirmed instead of polling until timeout (#848). Not part of the
-        // getTransaction status union, hence the string comparison.
+        // DUPLICATE: the hash is already known to the network, but the
+        // transaction may still be PENDING. Keep polling until SUCCESS/FAILED
+        // or timeout instead of treating it as confirmed (#1043, refines #848).
         if ((txResult.status as string) === "DUPLICATE") {
-          this.logger.log(`Transaction already known (DUPLICATE): ${txHash}`);
-          return txResult;
+          this.logger.log(`Transaction already known (DUPLICATE): ${txHash} — continuing to poll`);
+          await this.sleep(POLL_INTERVAL_MS);
+          continue;
         }
 
         if (txResult.status === "FAILED") {
@@ -697,6 +697,9 @@ export class StellarService {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         this.logger.warn(`RPC operation timed out after ${timeoutMs}ms: ${operation}`);
+        // #1044 — the SDK call can't be aborted; drop its eventual result/rejection
+        // so a late failure never surfaces as an unhandled rejection.
+        promise.catch(() => undefined);
         reject(
           new HttpException(
             { message: 'RPC operation timed out' },
