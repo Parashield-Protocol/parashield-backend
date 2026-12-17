@@ -162,9 +162,12 @@ model AuditLog {
   fromStatus String?
   toStatus   String?
   reason     String?
+  // #1042 — structured actor (wallet address or 'system') so audit rows can be filtered by who acted.
+  actor      String?
   occurredAt DateTime @default(now())
 
   @@index([entityType, entityId])
+  @@index([actor])
   @@index([occurredAt])
 }
 

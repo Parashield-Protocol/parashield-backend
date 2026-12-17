@@ -197,9 +197,9 @@ export class ClaimsService {
   // $transaction([...]) array alongside the status-changing write itself,
   // so the two commit together and the audit trail can't fall out of sync
   // with the actual status history.
-  private auditOp(entityType: 'Policy' | 'Claim', entityId: string, fromStatus: string, toStatus: string, reason?: string) {
+  private auditOp(entityType: 'Policy' | 'Claim', entityId: string, fromStatus: string, toStatus: string, reason?: string, actor = 'system') {
     return this.prisma.auditLog.create({
-      data: { entityType, entityId, fromStatus, toStatus, reason },
+      data: { entityType, entityId, fromStatus, toStatus, reason, actor },
     });
   }
 
