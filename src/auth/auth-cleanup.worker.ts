@@ -7,6 +7,7 @@ import { recordWorkerHeartbeat } from '../common/worker-heartbeat';
 import { DistributedLockService } from '../redis/distributed-lock.service';
 
 const CLEANUP_BATCH_SIZE = 1000;
+const CLEANUP_BATCH_PAUSE_MS = 50;
 
 /**
  * AuthCleanupWorker — periodically prunes expired AuthChallenge rows.
@@ -53,6 +54,8 @@ export class AuthCleanupWorker {
           });
           total += count;
           if (count === 0) break;
+          // #1046 — brief pause between batches so cleanup never hogs the table.
+          await new Promise((resolve) => setTimeout(resolve, CLEANUP_BATCH_PAUSE_MS));
         }
 
         if (total > 0) {
