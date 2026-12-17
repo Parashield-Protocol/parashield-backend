@@ -24,7 +24,21 @@ import {
 
 // 'Rejected' = trigger evaluated and not met (claim REJECTED). 'Failed' = an error
 // path that marked the claim FAILED for manual review (#807).
-export type ClaimResult = 'Paid' | 'Rejected' | 'Failed' | 'Expired' | 'AlreadyClaimed' | 'AlreadyProcessed' | 'PolicyNotActive' | 'PendingFinalPeriod';
+// #1074 — exported as a const map (not just a union type) so callers like
+// ClaimsWorker can reference CLAIM_RESULT.PAID instead of a string literal,
+// which a typo-checked union type does not protect against.
+export const CLAIM_RESULT = {
+  PAID: 'Paid',
+  REJECTED: 'Rejected',
+  FAILED: 'Failed',
+  EXPIRED: 'Expired',
+  ALREADY_CLAIMED: 'AlreadyClaimed',
+  ALREADY_PROCESSED: 'AlreadyProcessed',
+  POLICY_NOT_ACTIVE: 'PolicyNotActive',
+  PENDING_FINAL_PERIOD: 'PendingFinalPeriod',
+} as const;
+
+export type ClaimResult = (typeof CLAIM_RESULT)[keyof typeof CLAIM_RESULT];
 
 export interface ClaimSummary {
   id:             string;
@@ -220,19 +234,19 @@ export class ClaimsService {
     const { policy, reading } = await readClaimEvaluationSnapshot(this.prisma, policyId);
     if (!policy) {
       this.logger.warn(`Policy ${policyId} not found in DB`);
-      return 'PolicyNotActive';
+      return CLAIM_RESULT.POLICY_NOT_ACTIVE;
     }
 
     if (policy.status !== PolicyStatus.ACTIVE) {
       this.logger.warn(`Policy ${policyId} is not ACTIVE (status: ${policy.status})`);
-      return 'PolicyNotActive';
+      return CLAIM_RESULT.POLICY_NOT_ACTIVE;
     }
 
     // Expired check — policy.endTime is the authoritative reference, not the
     // lazily-updated status column (the EXPIRED cron runs at best once an hour).
     if (new Date() > policy.endTime) {
       this.logger.warn(`Policy ${policyId} coverage period ended at ${policy.endTime.toISOString()}`);
-      return 'Expired';
+      return CLAIM_RESULT.EXPIRED;
     }
 
     // #258 — evaluate only after endTime. Oracle keys that aggregate a whole
@@ -246,7 +260,7 @@ export class ClaimsService {
       this.logger.log(
         `Policy ${policyId} endTime (${policy.endTime.toISOString()}) not yet reached — deferring trigger evaluation`,
       );
-      return 'PendingFinalPeriod';
+      return CLAIM_RESULT.PENDING_FINAL_PERIOD;
     }
 
     // Duplicate guard (#163), atomic policy gate (#164) and claim insert run as
@@ -287,13 +301,13 @@ export class ClaimsService {
       this.logger.warn(
         `Duplicate autoProcess call for policy ${policyId} — existing claim id=${reservation.existingClaim.id} status=${reservation.existingClaim.status}`,
       );
-      return 'AlreadyProcessed';
+      return CLAIM_RESULT.ALREADY_PROCESSED;
     }
     if (reservation.kind === 'lostRace') {
       this.logger.warn(
         `Policy ${policyId} status gate missed — already claimed by a concurrent call`,
       );
-      return 'AlreadyProcessed';
+      return CLAIM_RESULT.ALREADY_PROCESSED;
     }
     const { claim } = reservation;
     // Every later policy write in this flow is guarded on this version, so it
@@ -340,7 +354,7 @@ export class ClaimsService {
         reason: 'No oracle reading available',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Rejected';
+      return CLAIM_RESULT.REJECTED;
     }
 
     // Evaluate trigger condition against product definition (#120: direct lookup, #266: cached map lookup).
@@ -390,7 +404,7 @@ export class ClaimsService {
         reason: 'Product not found',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Failed';
+      return CLAIM_RESULT.FAILED;
     }
     // #245 — Guard against non-numeric threshold values. Product.threshold is a
     // free-text string at the service boundary (Decimal serialised via .toString()).
@@ -435,7 +449,7 @@ export class ClaimsService {
         reason: 'Non-numeric product threshold',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Failed';
+      return CLAIM_RESULT.FAILED;
     }
     const comparison = product.comparison;
 
@@ -474,7 +488,7 @@ export class ClaimsService {
         reason: 'Trigger condition not met',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Rejected';
+      return CLAIM_RESULT.REJECTED;
     }
 
     // Trigger met — initiate Soroban payout via Claims Processor contract
@@ -534,7 +548,7 @@ export class ClaimsService {
         reason: 'On-chain payout failed',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Failed';
+      return CLAIM_RESULT.FAILED;
     }
 
     // #166 — Wrap both DB writes in a single transaction so a crash between them can't
@@ -601,7 +615,7 @@ export class ClaimsService {
       await this.policyStateCache?.invalidate(policyId);
     }
 
-    return 'Paid';
+    return CLAIM_RESULT.PAID;
   }
 
   /**

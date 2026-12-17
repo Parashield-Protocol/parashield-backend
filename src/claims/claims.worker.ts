@@ -3,7 +3,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { PolicyStatus } from '@prisma/client';
 import type Redis from 'ioredis';
-import { ClaimsService } from './claims.service';
+import { ClaimsService, CLAIM_RESULT } from './claims.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PolicyService, ProductSummary } from '../policy/policy.service';
 import { transition } from '../policy/policy-status.machine';
@@ -225,9 +225,9 @@ export class ClaimsWorker {
           // #854 — AlreadyProcessed and PolicyNotActive mean a claim already exists or the
           // policy is not in a state to be auto-processed. An ACTIVE policy in that state
           // may have an in-flight claim, so it must not be expired here.
-          const keepStatus = result === 'AlreadyProcessed' || result === 'PolicyNotActive';
+          const keepStatus = result === CLAIM_RESULT.ALREADY_PROCESSED || result === CLAIM_RESULT.POLICY_NOT_ACTIVE;
 
-          if (result !== 'Paid' && result !== 'PendingFinalPeriod' && !keepStatus) {
+          if (result !== CLAIM_RESULT.PAID && result !== CLAIM_RESULT.PENDING_FINAL_PERIOD && !keepStatus) {
             // #260/#367 — guard on the expected status (captured at query time,
             // above) so a concurrent status-writing path (a cancel endpoint,
             // admin override, overlapping cron ticks, or ClaimsService's own
