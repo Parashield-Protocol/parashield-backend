@@ -17,6 +17,9 @@ model Policy {
   // Immutable snapshot of the product's premium template at purchase time.
   premiumRate   Int       @default(0)
   premiumRateVersion Int  @default(1)
+  // #1052 — trigger rules snapshotted at purchase so later product edits can't change outcomes for existing policies.
+  triggerThreshold  Decimal? @db.Decimal(20, 7)
+  triggerComparison String?
   oracleKey     String
   startTime     DateTime
   endTime       DateTime
