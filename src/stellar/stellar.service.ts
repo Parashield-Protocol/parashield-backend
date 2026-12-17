@@ -691,6 +691,9 @@ export class StellarService {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         this.logger.warn(`RPC operation timed out after ${timeoutMs}ms: ${operation}`);
+        // #1044 — the SDK call can't be aborted; drop its eventual result/rejection
+        // so a late failure never surfaces as an unhandled rejection.
+        promise.catch(() => undefined);
         reject(
           new HttpException(
             { message: 'RPC operation timed out' },
