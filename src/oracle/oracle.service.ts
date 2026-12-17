@@ -732,8 +732,8 @@ export class OracleService implements OnApplicationShutdown, OnModuleDestroy {
     month: number,
   ): Promise<OracleReading> {
     const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
-    const endDate = new Date(year, month, 0);
-    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getDate()}`;
+    const endDate = new Date(Date.UTC(year, month, 0));
+    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getUTCDate()}`;
     const key = `rainfall:${lat},${lng}:${year}-${String(month).padStart(2, "0")}`;
 
     // Determine if the requested month is in the past relative to today.
@@ -803,7 +803,7 @@ export class OracleService implements OnApplicationShutdown, OnModuleDestroy {
     // Calculate confidence based on observed days coverage within the month.
     // For past months (all observed), this reflects data completeness.
     // For current month, this reflects how many observed days we have.
-    const daysInMonth = endDate.getDate();
+    const daysInMonth = endDate.getUTCDate();
     const observedCount = observedReadings.length;
     const coverage = observedCount / daysInMonth;
     // Capped at 95, not 100: the top 5 points are reserved so that a complete
@@ -853,8 +853,8 @@ export class OracleService implements OnApplicationShutdown, OnModuleDestroy {
     month: number,
   ): Promise<OracleReading> {
     const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
-    const endDate = new Date(year, month, 0);
-    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getDate()}`;
+    const endDate = new Date(Date.UTC(year, month, 0));
+    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getUTCDate()}`;
     const key = `temperature:${lat},${lng}:${year}-${String(month).padStart(2, "0")}`;
 
     const today = new Date();
@@ -902,7 +902,7 @@ export class OracleService implements OnApplicationShutdown, OnModuleDestroy {
     const avgTemp =
       temps.length > 0 ? temps.reduce((a, b) => a + b, 0) / temps.length : 0;
 
-    const expectedDays = endDate.getDate();
+    const expectedDays = endDate.getUTCDate();
     const coverage = temps.length / expectedDays;
     const confidence = Math.round(coverage * 95);
 

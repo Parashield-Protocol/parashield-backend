@@ -361,6 +361,43 @@ describe("OracleService.fetchRainfall", () => {
     });
   });
 
+  describe("fetchRainfallReading — UTC month boundaries (#1054)", () => {
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("should use 29 days (leap year) for a February request regardless of host timezone", async () => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date("2026-03-01T00:00:00Z"));
+
+      mockedAxios.get = jest.fn().mockResolvedValue({
+        data: { daily: { precipitation_sum: [], time: [] } },
+      });
+
+      await service.fetchRainfallReading(-0.0917, 34.7679, 2024, 2);
+
+      const callUrl = (mockedAxios.get as jest.Mock).mock.calls[0][0];
+      // 2024 is a leap year — the UTC-computed end date must be Feb 29, not Feb 28.
+      expect(callUrl).toContain("end_date=2024-02-29");
+    });
+
+    it("should not roll over the end date when run just before a UTC day boundary", async () => {
+      // Host local time could be on a different calendar day than UTC near midnight;
+      // the end-of-month calculation must stay anchored to UTC.
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date("2026-06-30T23:59:00Z"));
+
+      mockedAxios.get = jest.fn().mockResolvedValue({
+        data: { daily: { precipitation_sum: [], time: [] } },
+      });
+
+      await service.fetchRainfallReading(-0.0917, 34.7679, 2026, 6);
+
+      const callUrl = (mockedAxios.get as jest.Mock).mock.calls[0][0];
+      expect(callUrl).toContain("end_date=2026-06-30");
+    });
+  });
+
   describe("fetchTemperatureReading — archive endpoint fix (#157)", () => {
     beforeEach(() => {
       jest.useFakeTimers();
