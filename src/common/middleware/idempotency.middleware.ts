@@ -34,7 +34,7 @@ return 0
  * Intercepts POST/PUT/PATCH requests that include an `Idempotency-Key` header.
  *
  * First call  — processes normally, caches the response body + status in Redis
- *               for 24 hours under the key `idempotency:{method}:{path}:{key}`.
+ *               for 24 hours under the key `idempotency:{method}:{path}[?{sorted query}]:{key}`.
  * Repeat call — returns the cached response immediately with a
  *               `X-Idempotent-Replayed: true` header so callers can detect it.
  * Concurrent  — (#484) only the request holding the Redis lock
@@ -80,7 +80,14 @@ export class IdempotencyMiddleware implements NestMiddleware {
       return;
     }
 
-    const storeKey = `idempotency:${req.method}:${req.path}:${rawKey}`;
+    // #996 — include the canonical (sorted) query so different query strings of
+    // one path don't share a slot, while `?a=1&b=2` and `?b=2&a=1` still do.
+    const url = req.originalUrl ?? '';
+    const queryStart = url.indexOf('?');
+    const query = new URLSearchParams(queryStart < 0 ? '' : url.slice(queryStart + 1));
+    query.sort();
+    const queryString = query.toString();
+    const storeKey = `idempotency:${req.method}:${req.path}${queryString ? `?${queryString}` : ''}:${rawKey}`;
 
     // Guard against calling next() twice if Redis fails after the handler
     // has already been started under the lock.
