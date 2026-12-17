@@ -15,6 +15,10 @@ const BATCH_SIZE = 10;
 const PRODUCTS_PAGE_SIZE = 100;
 // #855 — expiring policies are read in pages of this size, not all at once.
 const EXPIRING_PAGE_SIZE = 500;
+// #1037 — the active-products map is loaded once per tick and reused for every
+// batch, so a product threshold can be at most this stale while a tick runs.
+// Ticks are bounded by this window: the map is reloaded when it is exceeded.
+const PRODUCTS_STALENESS_WINDOW_MS = 5 * 60 * 1000;
 
 // Returns a promise that resolves after `ms` milliseconds.
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -117,6 +121,7 @@ export class ClaimsWorker {
     // loading every expiring policy at once. Resuming after the last id means a
     // policy that stays ACTIVE (see #854) is never read twice in one tick.
     let productsMap: Map<string, ProductSummary> | null = null;
+    let productsLoadedAt = 0;
     let lastId: string | undefined;
     let totalPolicies  = 0;
     let totalSucceeded = 0;
@@ -140,8 +145,9 @@ export class ClaimsWorker {
       totalPolicies += expiringPage.length;
 
       // #266 — Fetch active products once per tick to avoid repeating N+1 Product queries inside batch loop
-      if (!productsMap) {
+      if (!productsMap || Date.now() - productsLoadedAt > PRODUCTS_STALENESS_WINDOW_MS) {
         productsMap = await this.loadActiveProductsMap();
+        productsLoadedAt = Date.now();
       }
 
       this.logger.log(
