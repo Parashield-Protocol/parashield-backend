@@ -106,7 +106,8 @@ export class StellarService {
   private readonly rpc: StellarRpc.Server;
   private readonly horizon: Horizon.Server;
   private readonly network: string;
-  private readonly keeperKeypair: Keypair;
+  // #1048 — loaded lazily so read-only boots (health, migrations) work without the keeper secret.
+  private _keeperKeypair?: Keypair;
   // #704 — cache network config at startup to avoid repeated env lookups
   private readonly _networkPassphrase: string;
   private readonly _horizonUrl: string;
@@ -156,14 +157,20 @@ export class StellarService {
         : "https://horizon-testnet.stellar.org");
     this.horizon = new Horizon.Server(horizonUrl);
     this._horizonUrl = horizonUrl;
-    const secret = config.get<string>("KEEPER_SECRET_KEY");
-    if (!secret) {
-      throw new Error(
-        "KEEPER_SECRET_KEY environment variable is required. " +
-        "Generate a testnet keypair with: stellar keys generate keeper --network testnet"
-      );
+  }
+
+  private get keeperKeypair(): Keypair {
+    if (!this._keeperKeypair) {
+      const secret = this.config.get<string>("KEEPER_SECRET_KEY");
+      if (!secret) {
+        throw new Error(
+          "KEEPER_SECRET_KEY environment variable is required. " +
+          "Generate a testnet keypair with: stellar keys generate keeper --network testnet"
+        );
+      }
+      this._keeperKeypair = Keypair.fromSecret(secret);
     }
-    this.keeperKeypair = Keypair.fromSecret(secret);
+    return this._keeperKeypair;
   }
 
   /** Simulate a read-only contract invocation and return the result XDR. */
