@@ -821,6 +821,18 @@ export class ClaimsService {
           throw new ConflictException({ message: `Policy ${policyId} changed while the claim was being submitted`, errorCode: ErrorCode.CLAIM_CONCURRENT_MODIFICATION });
         }
 
+        // #1050 — re-read the coverage limit inside the transaction: an admin may have
+        // lowered coverageMax after the check above, before this insert.
+        const liveProduct = await tx.product.findUnique({
+          where: { id: policy.productId },
+          select: { coverageMax: true },
+        });
+        if (liveProduct && policy.coverageXlm.gt(liveProduct.coverageMax)) {
+          throw new BadRequestException(
+            'Claim amount ' + policy.coverageXlm.toString() + ' exceeds the policy coverage limit of ' + liveProduct.coverageMax.toString(),
+          );
+        }
+
         // Duplicate claim guard: prevent double payouts or duplicate in-flight submissions
         const existingClaim = await tx.claim.findFirst({
           where: {
