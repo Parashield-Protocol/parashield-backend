@@ -21,7 +21,9 @@ export interface PrismaPoolConfig {
  * connection URL take precedence over environment variables.
  */
 function getEffectivePoolConfig(url: string | undefined): PrismaPoolConfig {
-  let connectionLimit = process.env.DATABASE_CONNECTION_LIMIT || DEFAULT_CONNECTION_LIMIT;
+  // #1059 — DATABASE_POOL_SIZE is accepted as an alias for DATABASE_CONNECTION_LIMIT.
+  let connectionLimit =
+    process.env.DATABASE_CONNECTION_LIMIT || process.env.DATABASE_POOL_SIZE || DEFAULT_CONNECTION_LIMIT;
   let poolTimeout = process.env.DATABASE_POOL_TIMEOUT || DEFAULT_POOL_TIMEOUT_SECONDS;
   let connectTimeout = process.env.DATABASE_CONNECT_TIMEOUT || DEFAULT_CONNECT_TIMEOUT_SECONDS;
 
