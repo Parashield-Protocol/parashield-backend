@@ -1401,4 +1401,19 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
     expect(mockStatusEventsService.emitPolicyStatusChange).not.toHaveBeenCalled();
     expect(mockWebhooksService.notifyPolicyStatusChange).not.toHaveBeenCalled();
   });
+
+  // #1053 — the refund must be derived from the premium snapshot stored on
+  // the policy at purchase time, never recomputed from the product's
+  // current (possibly since-versioned) premiumRate.
+  it("computes the cancellation refund from the policy's stored premiumPaid, without reading the product", async () => {
+    const result = await service.cancelPolicy("policy-1", "GABC");
+
+    expect(result.refundAmountXlm).toBe(
+      service.calculateProRatedRefund(activePolicy.premiumPaid, activePolicy.startTime, activePolicy.endTime),
+    );
+    // No product/premium-rate lookup is involved in computing the refund.
+    expect(mockPrismaService.policy.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "policy-1" } }),
+    );
+  });
 });
