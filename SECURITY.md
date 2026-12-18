@@ -6,6 +6,14 @@ Please report security vulnerabilities via GitHub's private vulnerability report
 
 **Do NOT open public issues for security vulnerabilities.**
 
+## Response Targets
+
+- **Acknowledgement:** within 2 business days of report.
+- **Initial assessment (severity + next steps):** within 5 business days of report.
+- **Fix or mitigation for critical/high severity issues:** within 30 days of acknowledgement.
+
+Contact: security@parashield-protocol.com
+
 ## PR Review Checklist (for maintainers)
 
 Before merging any PR, verify:

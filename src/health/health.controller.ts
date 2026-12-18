@@ -20,6 +20,13 @@ const DEFAULT_KEEPER_MIN_BALANCE_XLM = 5;
 // premature pod restarts whenever Horizon was merely slow, not down.
 const HEALTH_CHECK_RPC_TIMEOUT_MS = 3000;
 
+// #1076 — each dependency group below runs its own sequence of checks; some
+// (e.g. the database group's several sequential queries) have no per-query
+// timeout of their own. Bounding the whole group means one hung dependency
+// degrades only its own section of the response instead of hanging /health
+// entirely and blocking the other, healthy groups' results.
+const HEALTH_GROUP_TIMEOUT_MS = 5000;
+
 // Default replication lag threshold above which the database check is flagged
 // as degraded. 50 MB is a reasonable ceiling for a parametric insurance backend
 // where stale reads on claim/policy state must be bounded. Override via
@@ -100,10 +107,10 @@ export class HealthController {
    * than rejecting, which would hang the endpoint. Every Redis call is bounded
    * so a failure surfaces as queue status 'error' within the probe timeout.
    */
-  private async withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  private async withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = HEALTH_CHECK_RPC_TIMEOUT_MS): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out`)), HEALTH_CHECK_RPC_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
     });
     try {
       return await Promise.race([promise, timeout]);
@@ -276,7 +283,8 @@ export class HealthController {
 
     await Promise.all([
       // Database
-      (async () => {
+      this.withTimeout(
+        (async () => {
         try {
           await this.prisma.$queryRaw`SELECT 1`;
         } catch (err) {
@@ -472,9 +480,18 @@ export class HealthController {
           if (code === '42501') this.logger.warn(`Database replication stats unavailable due to insufficient privileges: ${message}`);
           else this.logger.warn(`Failed to fetch database replication stats: ${message}`);
         }
-      })(),
+        })(),
+        'Database health checks',
+        HEALTH_GROUP_TIMEOUT_MS,
+      ).catch((err: unknown) => {
+        dbStatus = 'error';
+        const message = this.sanitizeErrorMessage(err);
+        dbError = dbError ? `${dbError}; ${message}` : message;
+        this.logger.error(`Health check: database group timed out or failed: ${err instanceof Error ? err.message : String(err)}`);
+      }),
       // Stellar
-      (async () => {
+      this.withTimeout(
+        (async () => {
         // #441 — Direct Stellar RPC (Soroban) connectivity check.
         // getLatestLedger is the lightest available probe: it requires no
         // authentication, touches no account state, and always succeeds when
@@ -551,9 +568,18 @@ export class HealthController {
           const errorMsg = err instanceof Error ? err.message : String(err);
           this.logger.error(`Health check Stellar keeper/Horizon failed: ${errorMsg}`);
         }
-      })(),
+        })(),
+        'Stellar health checks',
+        HEALTH_GROUP_TIMEOUT_MS,
+      ).catch((err: unknown) => {
+        stellarStatus = 'error';
+        const message = this.sanitizeErrorMessage(err);
+        stellarError = stellarError ? `${stellarError}; ${message}` : message;
+        this.logger.error(`Health check: Stellar group timed out or failed: ${err instanceof Error ? err.message : String(err)}`);
+      }),
       // Redis / queue
-      (async () => {
+      this.withTimeout(
+        (async () => {
         // #403 — Redis/message queue connectivity check.
         // Background workers (claims, oracle) rely on Redis for job queuing and
         // distributed throttle storage; a silent Redis failure means those jobs
@@ -642,9 +668,18 @@ export class HealthController {
         } catch (err) {
           this.logger.warn(`Failed to fetch Redis memory info: ${err instanceof Error ? err.message : String(err)}`);
         }
-      })(),
+        })(),
+        'Redis/queue health checks',
+        HEALTH_GROUP_TIMEOUT_MS,
+      ).catch((err: unknown) => {
+        queueStatus = 'error';
+        const message = this.sanitizeErrorMessage(err);
+        queueError = queueError ? `${queueError}; ${message}` : message;
+        this.logger.error(`Health check: Redis/queue group timed out or failed: ${err instanceof Error ? err.message : String(err)}`);
+      }),
       // External APIs
-      (async () => {
+      this.withTimeout(
+        (async () => {
         // #554 — External API checks are cached for 30s so load balancers polling
         // every 5-10s don't trigger redundant outbound HTTP calls.
         const now = Date.now();
@@ -716,7 +751,16 @@ export class HealthController {
             aviationStackConfigured,
           };
         }
-      })(),
+        })(),
+        'External API health checks',
+        HEALTH_GROUP_TIMEOUT_MS,
+      ).catch((err: unknown) => {
+        openMeteoStatus = 'error';
+        aviationStackStatus = 'error';
+        const message = this.sanitizeErrorMessage(err);
+        openMeteoError = openMeteoError ? `${openMeteoError}; ${message}` : message;
+        this.logger.error(`Health check: external API group timed out or failed: ${err instanceof Error ? err.message : String(err)}`);
+      }),
     ]);
 
 
