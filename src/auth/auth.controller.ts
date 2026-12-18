@@ -80,9 +80,9 @@ export class AuthController {
     const levelKey = `auth:lockout-level:${walletAddress}`;
     try {
       const failures = await this.redis.incr(lockoutKey);
-      if (failures === 1) {
-        await this.redis.expire(lockoutKey, baseLockoutSeconds);
-      }
+      // #1004 — always (re)arm the TTL after INCR so a crash between the two
+      // calls on the first failure cannot leave a counter that never expires.
+      await this.redis.expire(lockoutKey, baseLockoutSeconds);
       // #968 — fire on >= so a skipped exact value still arms the lockout.
       // Level bumps only when the threshold is first reached so later
       // failures in the same window cannot stack progressive backoff.
@@ -114,7 +114,8 @@ export class AuthController {
     try {
       if (typeof this.redis.getdel === 'function') {
         const val = await this.redis.getdel(key);
-        if (val !== undefined && val !== null) return val;
+        // #1002 — only a non-empty string counts as a consumed nonce.
+        if (typeof val === 'string' && val.length > 0) return val;
       }
     } catch {
       // Fallback to Lua script if GETDEL is not supported on older Redis versions
@@ -129,7 +130,7 @@ export class AuthController {
     `;
     try {
       const res = await this.redis.eval(lua, 1, key);
-      return (res as string | null) ?? null;
+      return typeof res === 'string' && res.length > 0 ? res : null;
     } catch {
       return null;
     }
@@ -172,10 +173,13 @@ export class AuthController {
 
     // Generate a secure, cryptographically random nonce (32 bytes = 64 hex characters)
     const nonce = crypto.randomBytes(32).toString('hex');
-    const ttlSeconds = parseInt(
+    const parsedTtl = parseInt(
       this.configService?.get<string>('AUTH_NONCE_TTL_SECONDS') ?? `${DEFAULT_NONCE_TTL_SECONDS}`,
       10,
     );
+    // #1003 — a non-numeric or non-positive value must not reach Redis EX.
+    const ttlSeconds =
+      Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : DEFAULT_NONCE_TTL_SECONDS;
 
     // SET NX so a concurrent challenge request cannot clobber a live nonce
     const result = await this.redis.set(key, nonce, 'EX', ttlSeconds, 'NX');

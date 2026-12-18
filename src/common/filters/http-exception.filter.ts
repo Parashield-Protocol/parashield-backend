@@ -26,6 +26,9 @@ interface PrismaMapping {
 export class GlobalExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(GlobalExceptionFilter.name);
 
+  // #1026 — on any status, including 5xx, only method/path/status/stack are
+  // ever passed to the logger below; request headers (Authorization,
+  // x-wallet-signature) and the raw request body are never logged here.
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const res = ctx.getResponse<Response>();
@@ -81,7 +84,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     }
 
     // Extract human-readable string message
-    const message = this.extractMessage(rawResponse);
+    // #998 — never expose the raw exception message on 5xx responses.
+    const message =
+      status >= 500 ? 'Internal server error' : this.extractMessage(rawResponse);
 
     // Extract retryAfter header for 429 rate limit responses
     const retryAfter = this.extractRetryAfter(rawResponse);
@@ -148,7 +153,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     if (
       err instanceof Prisma.PrismaClientKnownRequestError ||
       name === 'PrismaClientKnownRequestError' ||
-      (typeof errorObj.code === 'string' && /^P\d{4}$/.test(errorObj.code))
+      // #997 — only duck-type a P-code when the error is a Prisma client class,
+      // so unrelated domain errors using P#### codes are not mapped as DB errors.
+      (name.startsWith('PrismaClient') &&
+        typeof errorObj.code === 'string' &&
+        /^P\d{4}$/.test(errorObj.code))
     ) {
       return {
         className: 'PrismaClientKnownRequestError',

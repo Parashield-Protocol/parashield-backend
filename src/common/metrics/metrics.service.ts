@@ -1,6 +1,14 @@
 import { Injectable } from '@nestjs/common';
 
 /**
+ * #1025 — This service only sanitizes metric labels in-process; it does not
+ * register an HTTP route. There is currently no `/metrics` endpoint exposed
+ * by this app. If a Prometheus scrape endpoint is added later, it MUST be
+ * bound to an internal-only network/listener or guarded by auth, since
+ * Prometheus metrics commonly leak request rates and error labels.
+ */
+
+/**
  * Maximum allowed distinct values per metric label before collapsing to 'other' (#709).
  * Prevents high-cardinality labels (wallet addresses, transaction IDs, UUIDs) from
  * exploding Prometheus registry memory usage.

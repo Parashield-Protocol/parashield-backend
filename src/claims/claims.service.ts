@@ -24,7 +24,21 @@ import {
 
 // 'Rejected' = trigger evaluated and not met (claim REJECTED). 'Failed' = an error
 // path that marked the claim FAILED for manual review (#807).
-export type ClaimResult = 'Paid' | 'Rejected' | 'Failed' | 'Expired' | 'AlreadyClaimed' | 'AlreadyProcessed' | 'PolicyNotActive' | 'PendingFinalPeriod';
+// #1074 — exported as a const map (not just a union type) so callers like
+// ClaimsWorker can reference CLAIM_RESULT.PAID instead of a string literal,
+// which a typo-checked union type does not protect against.
+export const CLAIM_RESULT = {
+  PAID: 'Paid',
+  REJECTED: 'Rejected',
+  FAILED: 'Failed',
+  EXPIRED: 'Expired',
+  ALREADY_CLAIMED: 'AlreadyClaimed',
+  ALREADY_PROCESSED: 'AlreadyProcessed',
+  POLICY_NOT_ACTIVE: 'PolicyNotActive',
+  PENDING_FINAL_PERIOD: 'PendingFinalPeriod',
+} as const;
+
+export type ClaimResult = (typeof CLAIM_RESULT)[keyof typeof CLAIM_RESULT];
 
 export interface ClaimSummary {
   id:             string;
@@ -87,6 +101,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  */
 @Injectable()
 export class ClaimsService {
+  private static readonly EVIDENCE_RETENTION_DAYS = 90;
   private readonly logger = new Logger(ClaimsService.name);
   private readonly claimCountCache = new Map<string, { total: number; expiresAt: number }>();
   private readonly manualReviewReportedAt = new Map<string, number>();
@@ -193,6 +208,13 @@ export class ClaimsService {
     });
   }
 
+  /** Remove binary evidence older than the configured retention window. */
+  async purgeExpiredEvidence(now = new Date()): Promise<number> {
+    const cutoff = new Date(now.getTime() - ClaimsService.EVIDENCE_RETENTION_DAYS * 86400000);
+    const result = await this.prisma.claimEvidence.deleteMany({ where: { createdAt: { lt: cutoff } } });
+    return result.count;
+  }
+
   // #350 — builds an auditLog.create() operation to append to a
   // $transaction([...]) array alongside the status-changing write itself,
   // so the two commit together and the audit trail can't fall out of sync
@@ -212,19 +234,12 @@ export class ClaimsService {
     const { policy, reading } = await readClaimEvaluationSnapshot(this.prisma, policyId);
     if (!policy) {
       this.logger.warn(`Policy ${policyId} not found in DB`);
-      return 'PolicyNotActive';
+      return CLAIM_RESULT.POLICY_NOT_ACTIVE;
     }
 
     if (policy.status !== PolicyStatus.ACTIVE) {
       this.logger.warn(`Policy ${policyId} is not ACTIVE (status: ${policy.status})`);
-      return 'PolicyNotActive';
-    }
-
-    // Expired check — policy.endTime is the authoritative reference, not the
-    // lazily-updated status column (the EXPIRED cron runs at best once an hour).
-    if (new Date() > policy.endTime) {
-      this.logger.warn(`Policy ${policyId} coverage period ended at ${policy.endTime.toISOString()}`);
-      return 'Expired';
+      return CLAIM_RESULT.POLICY_NOT_ACTIVE;
     }
 
     // #258 — evaluate only after endTime. Oracle keys that aggregate a whole
@@ -234,11 +249,15 @@ export class ClaimsService {
     // without touching any state until endTime has actually passed — the next
     // hourly tick will pick this policy back up (it's still ACTIVE with the
     // same endTime) once the full period's data is available.
+    //
+    // #1079 — this must be the only early-return gate: an earlier `now >
+    // endTime` check short-circuited straight to EXPIRED, leaving only the
+    // exact endTime millisecond to ever reach trigger evaluation below.
     if (new Date() < policy.endTime) {
       this.logger.log(
         `Policy ${policyId} endTime (${policy.endTime.toISOString()}) not yet reached — deferring trigger evaluation`,
       );
-      return 'PendingFinalPeriod';
+      return CLAIM_RESULT.PENDING_FINAL_PERIOD;
     }
 
     // Duplicate guard (#163), atomic policy gate (#164) and claim insert run as
@@ -279,13 +298,13 @@ export class ClaimsService {
       this.logger.warn(
         `Duplicate autoProcess call for policy ${policyId} — existing claim id=${reservation.existingClaim.id} status=${reservation.existingClaim.status}`,
       );
-      return 'AlreadyProcessed';
+      return CLAIM_RESULT.ALREADY_PROCESSED;
     }
     if (reservation.kind === 'lostRace') {
       this.logger.warn(
         `Policy ${policyId} status gate missed — already claimed by a concurrent call`,
       );
-      return 'AlreadyProcessed';
+      return CLAIM_RESULT.ALREADY_PROCESSED;
     }
     const { claim } = reservation;
     // Every later policy write in this flow is guarded on this version, so it
@@ -332,7 +351,7 @@ export class ClaimsService {
         reason: 'No oracle reading available',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Rejected';
+      return CLAIM_RESULT.REJECTED;
     }
 
     // Evaluate trigger condition against product definition (#120: direct lookup, #266: cached map lookup).
@@ -382,7 +401,7 @@ export class ClaimsService {
         reason: 'Product not found',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Failed';
+      return CLAIM_RESULT.FAILED;
     }
     // #245 — Guard against non-numeric threshold values. Product.threshold is a
     // free-text string at the service boundary (Decimal serialised via .toString()).
@@ -392,7 +411,9 @@ export class ClaimsService {
     // for manual review and revert the atomic gate so the policy can be retried.
     let threshold: bigint;
     try {
-      threshold = parseDecimalScaled(product.threshold);
+      // #1051 — prefer the trigger snapshot taken when the policy was sold; fall back to
+      // the live product only for policies created before snapshots existed.
+      threshold = parseDecimalScaled(policy.triggerThreshold?.toString() ?? product.threshold);
     } catch {
       this.logger.error(
         `Product ${policy.productId} has non-numeric threshold "${product.threshold}" — cannot evaluate trigger for policy ${policyId}, marking claim FAILED for manual review`,
@@ -427,9 +448,9 @@ export class ClaimsService {
         reason: 'Non-numeric product threshold',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Failed';
+      return CLAIM_RESULT.FAILED;
     }
-    const comparison = product.comparison;
+    const comparison = policy.triggerComparison ?? product.comparison;
 
     // #712 — Compare the exact scaled values. Semantics are unchanged: 'LessThan'
     // triggers strictly below the threshold, otherwise strictly above; a reading
@@ -466,7 +487,7 @@ export class ClaimsService {
         reason: 'Trigger condition not met',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Rejected';
+      return CLAIM_RESULT.REJECTED;
     }
 
     // Trigger met — initiate Soroban payout via Claims Processor contract
@@ -526,7 +547,7 @@ export class ClaimsService {
         reason: 'On-chain payout failed',
       });
       await this.policyStateCache?.invalidate(policyId);
-      return 'Failed';
+      return CLAIM_RESULT.FAILED;
     }
 
     // #166 — Wrap both DB writes in a single transaction so a crash between them can't
@@ -537,17 +558,26 @@ export class ClaimsService {
     // #260 — the policy write is guarded with an expected-status WHERE (rather than
     // `where: { id }` alone) so a second status-writing path racing on this row can't
     // silently clobber it; the affected-row count is checked below.
-    const [, policyUpdateResult] = await financialBatch(this.prisma, `claim ${claim.id}`, () => [
-      this.prisma.claim.update({
-        where: { id: claim.id },
-        data:  { status: ClaimStatus.PAID, triggerMet: true, processedAt: new Date(), txHash, payoutAmount: policy.coverageXlm },
-      }),
-      this.prisma.policy.updateMany({
-        where: gatedPolicy,
-        data:  { status: transition('PROCESSING', 'CLAIMED') as PolicyStatus, version: { increment: 1 } },
-      }),
-      this.auditOp('Claim', claim.id, ClaimStatus.PROCESSING, ClaimStatus.PAID, `Payout confirmed, txHash=${txHash}`),
-    ]);
+    let policyUpdateResult: { count: number } = { count: 0 };
+    let persisted = false;
+    let persistenceError: unknown;
+    for (let attempt = 1; attempt <= 3 && !persisted; attempt += 1) {
+      try {
+        [, policyUpdateResult] = await financialBatch(this.prisma, `claim ${claim.id}`, () => [
+          this.prisma.claim.update({ where: { id: claim.id }, data: { status: ClaimStatus.PAID, triggerMet: true, processedAt: new Date(), txHash, payoutAmount: policy.coverageXlm } }),
+          this.prisma.policy.updateMany({ where: gatedPolicy, data: { status: transition('PROCESSING', 'CLAIMED') as PolicyStatus, version: { increment: 1 } } }),
+          this.auditOp('Claim', claim.id, ClaimStatus.PROCESSING, ClaimStatus.PAID, `Payout confirmed, txHash=${txHash}`),
+        ]);
+        persisted = true;
+      } catch (error) {
+        persistenceError = error;
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 100));
+      }
+    }
+    if (!persisted) {
+      this.logger.error(`On-chain payout succeeded but DB reconciliation failed for claim ${claim.id}`, persistenceError);
+      throw persistenceError;
+    }
 
     if (policyUpdateResult.count === 0) {
       this.logger.error(
@@ -584,7 +614,7 @@ export class ClaimsService {
       await this.policyStateCache?.invalidate(policyId);
     }
 
-    return 'Paid';
+    return CLAIM_RESULT.PAID;
   }
 
   /**
@@ -819,6 +849,18 @@ export class ClaimsService {
           throw new ConflictException({ message: `Policy ${policyId} changed while the claim was being submitted`, errorCode: ErrorCode.CLAIM_CONCURRENT_MODIFICATION });
         }
 
+        // #1050 — re-read the coverage limit inside the transaction: an admin may have
+        // lowered coverageMax after the check above, before this insert.
+        const liveProduct = await tx.product.findUnique({
+          where: { id: policy.productId },
+          select: { coverageMax: true },
+        });
+        if (liveProduct && policy.coverageXlm.gt(liveProduct.coverageMax)) {
+          throw new BadRequestException(
+            'Claim amount ' + policy.coverageXlm.toString() + ' exceeds the policy coverage limit of ' + liveProduct.coverageMax.toString(),
+          );
+        }
+
         // Duplicate claim guard: prevent double payouts or duplicate in-flight submissions
         const existingClaim = await tx.claim.findFirst({
           where: {
@@ -874,13 +916,21 @@ export class ClaimsService {
         ],
       );
       this.logger.log(`Manual claim submitted on-chain: id=${claim.id} txHash=${txHash}`);
-      await financialBatch(this.prisma, `claim ${claim.id}`, () => [
-        this.prisma.claim.update({
-          where: { id: claim.id },
-          data:  { status: ClaimStatus.PROCESSING, txHash },
-        }),
-        this.auditOp('Claim', claim.id, ClaimStatus.PENDING, ClaimStatus.PROCESSING, `Submitted on-chain, txHash=${txHash}`),
-      ]);
+      let persisted = false;
+      let persistenceError: unknown;
+      for (let attempt = 1; attempt <= 3 && !persisted; attempt += 1) {
+        try {
+          await financialBatch(this.prisma, `claim ${claim.id}`, () => [
+            this.prisma.claim.update({ where: { id: claim.id }, data: { status: ClaimStatus.PROCESSING, txHash } }),
+            this.auditOp('Claim', claim.id, ClaimStatus.PENDING, ClaimStatus.PROCESSING, `Submitted on-chain, txHash=${txHash}`),
+          ]);
+          persisted = true;
+        } catch (error) {
+          persistenceError = error;
+          if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 100));
+        }
+      }
+      if (!persisted) throw persistenceError;
       this.webhooks.notifyClaimStatusChange({
         claimId: claim.id,
         fromStatus: ClaimStatus.PENDING,
@@ -1043,7 +1093,22 @@ export class ClaimsService {
     this.logger.log(`get_claim: ${claimId}`);
     const claim = await this.prisma.claim.findUnique({
       where: { id: claimId },
-      include: { policy: true },
+      // #1049 — load only the policy columns the summary uses, not the full row.
+      include: {
+        policy: {
+          select: {
+            id: true,
+            productId: true,
+            policyholder: true,
+            coverageXlm: true,
+            premiumPaid: true,
+            oracleKey: true,
+            startTime: true,
+            endTime: true,
+            status: true,
+          },
+        },
+      },
     });
     if (!claim) return null;
     if (viewerWallet && claim.claimant !== viewerWallet) {

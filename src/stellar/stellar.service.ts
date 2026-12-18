@@ -126,12 +126,17 @@ export class StellarService {
     const prev = this.accountLocks.get(publicKey) ?? Promise.resolve();
     let release: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    this.accountLocks.set(publicKey, prev.then(() => gate));
+    const tail = prev.then(() => gate);
+    this.accountLocks.set(publicKey, tail);
     await prev;
     try {
       return await fn();
     } finally {
       release!();
+      // #1001 — drop the entry once idle so the map does not grow per account.
+      if (this.accountLocks.get(publicKey) === tail) {
+        this.accountLocks.delete(publicKey);
+      }
     }
   }
 
@@ -213,7 +218,8 @@ export class StellarService {
     // #745 — Validate memo length before building the transaction.
     const validMemo = validateMemo(memo);
 
-    if (!/^C[A-BA-HJ-NP-Z0-9]{55}$/.test(contractId)) {
+    // #1000 — validate with StrKey (checksum + version byte), not just a regex.
+    if (!StrKey.isValidContract(contractId)) {
       throw new BadRequestException(
         `Invalid Stellar contract address: ${contractId}`,
       );
@@ -490,6 +496,7 @@ export class StellarService {
     tx: Transaction,
     authenticatedWallet?: string,
     correlationId?: string,
+    signerKeypair?: Keypair,
   ): Promise<StellarRpc.Api.SendTransactionResponse> {
     // If authenticatedWallet is provided, validate source account BEFORE any RPC calls or signing
     if (authenticatedWallet) {
@@ -508,7 +515,8 @@ export class StellarService {
     }
 
     const assembledTx = StellarRpc.assembleTransaction(tx, simResult).build();
-    assembledTx.sign(this.keeperKeypair);
+    // #999 — sign with the intended signer when supplied; keeper is the default.
+    assembledTx.sign(signerKeypair ?? this.keeperKeypair);
 
     // #528 — TRY_AGAIN_LATER means the RPC node's queue rejected the
     // submission outright (never broadcast), so the same signed transaction

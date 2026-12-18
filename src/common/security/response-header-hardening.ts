@@ -90,6 +90,14 @@ export interface SecurityHeaderOptions {
   extraHeadersToStrip?: readonly string[];
   /** Helmet options; merged over the secure defaults. */
   helmetOptions?: HelmetOptions;
+  /**
+   * #1024 — Extra origins to allow in the CSP `connect-src` directive, on top
+   * of `'self'`. Pass the configured STELLAR_RPC_URL / HORIZON_URL origins so
+   * the Swagger UI at /docs (served from this app, under the same CSP) can
+   * reach Soroban RPC / Horizon directly from the browser without being
+   * blocked by the default `connect-src 'self'`.
+   */
+  extraConnectSrc?: readonly string[];
 }
 
 /**
@@ -126,6 +134,15 @@ export function applySecurityHeaders(
         includeSubDomains: true,
         preload: true,
       } : false,
+      // #1024 — connect-src otherwise falls back to default-src 'self',
+      // which blocks browser calls (e.g. Swagger "Try it out" at /docs) to
+      // the configured Soroban RPC / Horizon hosts.
+      contentSecurityPolicy: {
+        directives: {
+          ...helmet.contentSecurityPolicy.getDefaultDirectives(),
+          'connect-src': ["'self'", ...(options.extraConnectSrc ?? [])],
+        },
+      },
       ...options.helmetOptions,
       // Hard-code this on regardless of caller options: leaking the stack is
       // the thing this module exists to prevent.

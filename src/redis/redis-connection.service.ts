@@ -36,6 +36,9 @@ export function runtimeRetryDelay(times: number): number {
 export class RedisConnectionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RedisConnectionService.name);
   private closed = false;
+  // #1058 — false until the startup handshake succeeds, and again if it fails,
+  // so a client left in a failed state is never treated as usable.
+  private healthy = false;
 
   constructor(
     @Inject('REDIS_CLIENT') private readonly client: Redis,
@@ -48,7 +51,13 @@ export class RedisConnectionService implements OnModuleInit, OnModuleDestroy {
     );
     const target: RedisTarget = parseRedisTarget(this.config.get<string>('REDIS_URL'));
 
-    await connectWithRetry(this.client, options, target, this.retryDeps(), this.retryLogger());
+    try {
+      await connectWithRetry(this.client, options, target, this.retryDeps(), this.retryLogger());
+    } catch (err) {
+      this.healthy = false;
+      throw err;
+    }
+    this.healthy = true;
     this.enableRuntimeReconnect();
 
     this.logger.log(
@@ -56,9 +65,15 @@ export class RedisConnectionService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  /** True only after a successful startup connect; false after a failed one. */
+  isHealthy(): boolean {
+    return this.healthy;
+  }
+
   async onModuleDestroy(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.healthy = false;
     await this.closeClient();
   }
 

@@ -59,11 +59,23 @@ describe('UsdcPrecisionValidationMiddleware', () => {
     }).toThrow(BadRequestException);
   });
 
-  it('should validate coverageAmount field', () => {
+  it('does not validate response-only coverageAmount field', () => {
     mockRequest.body = { coverageAmount: '1000.12345678' };
-    expect(() => {
-      middleware.use(mockRequest as Request, mockResponse as Response, mockNext);
-    }).toThrow(BadRequestException);
+    middleware.use(mockRequest as Request, mockResponse as Response, mockNext);
+    expect(mockNext).toHaveBeenCalled();
+  });
+
+  it.each(['threshold', 'coverageMin', 'coverageMax', 'coverageXlm'])
+    ('validates the monetary DTO field %s', (field) => {
+      mockRequest.body = { [field]: '10.12345678' };
+      expect(() => middleware.use(mockRequest as Request, mockResponse as Response, mockNext))
+        .toThrow(BadRequestException);
+    });
+
+  it('does not treat response-only or non-DTO names as request amounts', () => {
+    mockRequest.body = { premiumPaid: '10.12345678', payoutAmount: '10.12345678' };
+    middleware.use(mockRequest as Request, mockResponse as Response, mockNext);
+    expect(mockNext).toHaveBeenCalled();
   });
 
   it('should validate nested objects', () => {

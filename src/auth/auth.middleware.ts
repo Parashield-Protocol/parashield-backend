@@ -155,11 +155,13 @@ export class AuthMiddleware implements NestMiddleware {
     // #1084 — consume (not just read) the nonce from whichever store has it,
     // atomically, so a concurrent duplicate request cannot also observe it.
     let challenge: { nonce: string; expiresAt: Date | null } | null = null;
+    let fromRedis = false;
     try {
       const redisNonce = await this.consumeRedisNonce(address);
       if (redisNonce) {
         // Redis TTL already guarantees the nonce has not expired.
         challenge = { nonce: redisNonce, expiresAt: null };
+        fromRedis = true;
       } else {
         challenge = await this.prisma.authChallenge.delete({
           where:  { walletAddress: address },
@@ -209,15 +211,12 @@ export class AuthMiddleware implements NestMiddleware {
     try {
       const messageBuffer = Buffer.from(message, 'utf8');
       const nonceBuffer = Buffer.from(challenge.nonce, 'utf8');
-      // Pad the shorter buffer so timingSafeEqual always compares equal-length
-      // buffers — avoids leaking the expected nonce length via a timing
-      // side-channel on the length check (see #551).
-      const maxLen = Math.max(messageBuffer.length, nonceBuffer.length);
-      const paddedMessage = Buffer.alloc(maxLen, 0);
-      const paddedNonce   = Buffer.alloc(maxLen, 0);
-      messageBuffer.copy(paddedMessage);
-      nonceBuffer.copy(paddedNonce);
-      if (!timingSafeEqual(paddedMessage, paddedNonce)) {
+      // #1005 — require an exact length and content match. The old zero-padded
+      // comparison accepted `nonce + NUL bytes` as equal to the nonce.
+      if (
+        messageBuffer.length !== nonceBuffer.length ||
+        !timingSafeEqual(messageBuffer, nonceBuffer)
+      ) {
         this.logger.warn(`Header-auth rejected: message does not match nonce for ${this.truncateAddress(address)}`);
         this.unauthorized(res, { statusCode: 401, message: 'Invalid challenge message' });
         return;
@@ -245,8 +244,30 @@ export class AuthMiddleware implements NestMiddleware {
       return;
     }
 
-    // #1084 — the nonce was already atomically consumed above, before
-    // verification; no further invalidation is needed (or possible) here.
+    // #1006 — consume the nonce atomically (GETDEL) so a concurrent replay of
+    // the same signed request cannot also pass, independent of the DB delete.
+    if (fromRedis) {
+      let consumed: string | null = null;
+      try {
+        consumed = typeof this.redis.getdel === 'function'
+          ? await this.redis.getdel(`auth:nonce:${address}`)
+          : challenge.nonce;
+      } catch (err) {
+        this.logger.warn(`Failed to consume redis nonce for ${this.truncateAddress(address)}: ${err}`);
+      }
+      if (consumed === null) {
+        this.logger.warn(`Header-auth rejected: nonce already used for ${this.truncateAddress(address)}`);
+        this.unauthorized(res, { statusCode: 401, message: 'Challenge already used. Request a new challenge.' });
+        return;
+      }
+    } else {
+      await this.redis.del(`auth:nonce:${address}`).catch((err) => {
+        this.logger.warn(`Failed to delete redis nonce for ${this.truncateAddress(address)}: ${err}`);
+      });
+    }
+    await this.prisma.authChallenge.delete({ where: { walletAddress: address } }).catch((err) => {
+      this.logger.warn(`Failed to delete challenge for ${this.truncateAddress(address)}: ${err}`);
+    });
 
     req.wallet = address;
     this.logger.log(`Wallet authenticated via header: ${this.truncateAddress(address)}`);

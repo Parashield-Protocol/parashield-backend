@@ -7,13 +7,16 @@ import {
   Min,
   Max,
   IsIn,
+  IsEnum,
   IsOptional,
 } from 'class-validator';
 import { ApiProperty, PartialType } from '@nestjs/swagger';
+import { ProductStatus } from '@prisma/client';
 
 const CATEGORIES   = ['crop', 'flight', 'disaster', 'health', 'defi'];
 const COMPARISONS  = ['gte', 'lte', 'eq'];
-const STATUSES     = ['ACTIVE', 'INACTIVE', 'DEPRECATED'];
+// #1040 — derive allowed statuses from the Prisma enum so the DTO cannot drift.
+const STATUSES     = Object.values(ProductStatus);
 
 export class CreateProductDto {
   @ApiProperty({ description: 'Product name', example: 'Kisumu Rainfall Cover' })
@@ -64,8 +67,8 @@ export class CreateProductDto {
   @ApiProperty({ description: 'Product status', enum: STATUSES, required: false, default: 'ACTIVE' })
   @IsOptional()
   @IsString()
-  @IsIn(STATUSES)
-  status?: string;
+  @IsEnum(ProductStatus)
+  status?: ProductStatus;
 }
 
 export class UpdateProductDto extends PartialType(CreateProductDto) {}

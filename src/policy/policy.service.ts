@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, GoneException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, PolicyStatus, ProductStatus, Product } from '@prisma/client';
+import { Prisma, PolicyStatus, ProductStatus, Product, ClaimStatus } from '@prisma/client';
 import { TransactionBuilder, Transaction, Address, Operation, rpc as StellarRpc, scValToNative, nativeToScVal } from '@stellar/stellar-sdk';
 import { StellarService } from '../stellar/stellar.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -208,6 +208,13 @@ export class PolicyService {
         const match = oracleKey.match(/:(\d{4}-\d{2}-\d{2})$/);
         if (match) {
           const keyDate = new Date(match[1] + 'T00:00:00.000Z');
+          // #990 — reject non-existent calendar dates (e.g. 2026-02-31 rolls to March).
+          if (isNaN(keyDate.getTime()) || keyDate.toISOString().slice(0, 10) !== match[1]) {
+            return {
+              valid: false,
+              reason: `oracleKey date ${match[1]} is not a valid calendar date`,
+            };
+          }
           if (keyDate < startTime || keyDate > endTime) {
             return {
               valid: false,
@@ -413,6 +420,8 @@ export class PolicyService {
           coverageXlm:  dto.coverageXlm,
           premiumPaid,
           ...rateSnapshot,
+          triggerThreshold:  product.threshold,
+          triggerComparison: product.comparison,
           oracleKey:    dto.oracleKey,
           startTime:    now,
           endTime,
@@ -1048,7 +1057,15 @@ export class PolicyService {
     );
 
     const result = await this.prisma.policy.updateMany({
-      where: { id: policyId, status: PolicyStatus.ACTIVE },
+      // #1082 — also require no in-flight claim. Without this, a claim can be
+      // inserted PENDING (policy still ACTIVE) and then this cancel races it:
+      // the policy is cancelled here while the claim goes on to PROCESSING/PAID
+      // against a policy that is no longer active.
+      where: {
+        id: policyId,
+        status: PolicyStatus.ACTIVE,
+        claims: { none: { status: { in: [ClaimStatus.PENDING, ClaimStatus.PROCESSING] } } },
+      },
       data:  { status: PolicyStatus.CANCELLED, version: { increment: 1 } },
     });
     if (result.count === 0) {
@@ -1263,7 +1280,7 @@ export class PolicyService {
         premiumRate:  dto.premiumRate,
         premiumRateVersion: 1,
         maxDuration:  dto.maxDuration,
-        status:       (dto.status as ProductStatus) ?? ProductStatus.ACTIVE,
+        status:       dto.status ?? ProductStatus.ACTIVE,
       },
     });
     this.logger.log(`Admin created product ${product.id} (${product.name})`);
@@ -1292,7 +1309,7 @@ export class PolicyService {
           premiumRateVersion: nextPremiumRateVersion(existing, dto.premiumRate),
         } : {}),
         ...(dto.maxDuration  !== undefined ? { maxDuration: dto.maxDuration } : {}),
-        ...(dto.status       !== undefined ? { status: dto.status as ProductStatus } : {}),
+        ...(dto.status       !== undefined ? { status: dto.status } : {}),
       },
     });
     this.logger.log(`Admin updated product ${product.id}`);

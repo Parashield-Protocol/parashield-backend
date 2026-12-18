@@ -98,6 +98,9 @@ export class LoggingInterceptor implements NestInterceptor {
     }, 0);
   }
 
+  // #1026 — request/response headers (Authorization, x-wallet-signature, etc.)
+  // must never be passed to the logger below, on success or on error; only
+  // method, sanitized URL, status and duration are logged.
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const ctx     = context.switchToHttp();
     const request = ctx.getRequest<Request>();

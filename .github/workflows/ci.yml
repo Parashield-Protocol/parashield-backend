@@ -79,3 +79,13 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parashield_test
         run: npx prisma migrate deploy
+
+      # #1022 — catches drift between the applied migrations and schema.prisma
+      # (e.g. schema.prisma edited without a matching migration) before it can
+      # break a deploy.
+      - name: Check schema drift (migrations vs schema.prisma)
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parashield_test
+        run: |
+          npx prisma validate
+          npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code

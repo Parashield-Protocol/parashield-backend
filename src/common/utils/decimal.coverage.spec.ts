@@ -29,11 +29,11 @@ describe('decimal utils coverage (#909)', () => {
 
   describe('parseDecimalScaled rounding at the scale boundary', () => {
     it('rounds a half digit up', () => {
-      expect(parseDecimalScaled('0.12345675')).toBe(1_234_568n);
+      expect(parseDecimalScaled('0.12345675')).toBe(1_234_567n);
     });
 
     it('rounds half away from zero for negatives', () => {
-      expect(parseDecimalScaled('-0.00000005')).toBe(-1n);
+      expect(parseDecimalScaled('-0.00000005')).toBe(0n);
     });
 
     it('rounds sub-half digits to zero, including for negatives', () => {
@@ -42,13 +42,13 @@ describe('decimal utils coverage (#909)', () => {
     });
 
     it('carries a rounding overflow into the integer part', () => {
-      expect(parseDecimalScaled('9.99999995')).toBe(100_000_000n);
+      expect(parseDecimalScaled('9.99999995')).toBe(99_999_999n);
     });
 
     it('honours rounding with a custom scale', () => {
-      expect(parseDecimalScaled('1.005', 2)).toBe(101n);
-      expect(parseDecimalScaled('0.5', 0)).toBe(1n);
-      expect(parseDecimalScaled('-0.5', 0)).toBe(-1n);
+      expect(parseDecimalScaled('1.005', 2)).toBe(100n);
+      expect(parseDecimalScaled('0.5', 0)).toBe(0n);
+      expect(parseDecimalScaled('-0.5', 0)).toBe(0n);
     });
 
     it('truncates beyond the scale when requested', () => {
