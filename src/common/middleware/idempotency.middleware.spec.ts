@@ -36,10 +36,17 @@ function fakeRes() {
     setImmediate(() => res.emit('finish'));
     return res;
   });
+  res.send = jest.fn((body: unknown) => {
+    res.body = body;
+    res.headersSent = true;
+    setImmediate(() => res.emit('finish'));
+    return res;
+  });
   return res;
 }
 
-const req = (key = 'abc') => ({ method: 'POST', path: '/api/v1/policies', headers: { 'idempotency-key': key } }) as any;
+const req = (key = 'abc', query: Record<string, unknown> = {}) =>
+  ({ method: 'POST', path: '/api/v1/policies', query, headers: { 'idempotency-key': key } }) as any;
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 describe('IdempotencyMiddleware', () => {
@@ -150,6 +157,49 @@ describe('IdempotencyMiddleware', () => {
       expect(next).toHaveBeenCalledTimes(1);
       expect(res.statusCode).toBe(201);
     });
+  });
+
+  it('#996 — different query strings on the same path do not share an idempotency slot', async () => {
+    const redis = fakeRedis();
+    const mw = new IdempotencyMiddleware(redis as any);
+
+    const res1 = fakeRes();
+    mw.use(req('abc', { page: '1' }), res1, () => res1.status(201).json({ page: 1 }));
+    await tick(10);
+
+    const res2 = fakeRes();
+    const next2 = jest.fn(() => res2.status(201).json({ page: 2 }));
+    mw.use(req('abc', { page: '2' }), res2, next2);
+    await tick(10);
+
+    // The second request must run the handler itself rather than replaying
+    // the first page's cached body.
+    expect(next2).toHaveBeenCalledTimes(1);
+    expect(res2.body).toEqual({ page: 2 });
+    expect(res2.headers['X-Idempotent-Replayed']).toBeUndefined();
+  });
+
+  it('#995 — caches and replays a response sent via res.send instead of res.json', async () => {
+    const redis = fakeRedis();
+    const mw = new IdempotencyMiddleware(redis as any);
+    let executions = 0;
+
+    const res1 = fakeRes();
+    mw.use(req(), res1, () => {
+      executions++;
+      res1.status(201).send(JSON.stringify({ id: 'policy-1' }));
+    });
+    await tick(10);
+
+    const res2 = fakeRes();
+    const next2 = jest.fn();
+    mw.use(req(), res2, next2);
+    await tick(10);
+
+    expect(executions).toBe(1);
+    expect(next2).not.toHaveBeenCalled();
+    expect(res2.body).toBe(JSON.stringify({ id: 'policy-1' }));
+    expect(res2.headers['X-Idempotent-Replayed']).toBe('true');
   });
 
   it('fails open when Redis is unavailable', async () => {

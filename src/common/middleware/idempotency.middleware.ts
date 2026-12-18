@@ -34,7 +34,9 @@ return 0
  * Intercepts POST/PUT/PATCH requests that include an `Idempotency-Key` header.
  *
  * First call  — processes normally, caches the response body + status in Redis
- *               for 24 hours under the key `idempotency:{method}:{path}:{key}`.
+ *               for 24 hours under the key `idempotency:{method}:{path}?{query}:{key}`
+ *               (the query string is canonicalized — sorted by key — so two
+ *               equivalent query-string orderings share one slot).
  * Repeat call — returns the cached response immediately with a
  *               `X-Idempotent-Replayed: true` header so callers can detect it.
  * Concurrent  — (#484) only the request holding the Redis lock
@@ -80,7 +82,10 @@ export class IdempotencyMiddleware implements NestMiddleware {
       return;
     }
 
-    const storeKey = `idempotency:${req.method}:${req.path}:${rawKey}`;
+    // #996 — include the canonical (sorted) query string so two query-string
+    // variants of the same path (e.g. differing ?page=) don't share one
+    // idempotency slot and replay the wrong cached body.
+    const storeKey = `idempotency:${req.method}:${req.path}${this.canonicalQuerySuffix(req.query)}:${rawKey}`;
 
     // Guard against calling next() twice if Redis fails after the handler
     // has already been started under the lock.
@@ -100,6 +105,24 @@ export class IdempotencyMiddleware implements NestMiddleware {
       );
       if (!res.headersSent) nextOnce();
     });
+  }
+
+  /** Build a sorted, canonical `?key=value&...` suffix from req.query (empty string if none). */
+  private canonicalQuerySuffix(query: Request['query']): string {
+    if (!query || typeof query !== 'object') return '';
+    const keys = Object.keys(query as Record<string, unknown>).sort();
+    if (keys.length === 0) return '';
+
+    const params = new URLSearchParams();
+    for (const key of keys) {
+      const value = (query as Record<string, unknown>)[key];
+      if (Array.isArray(value)) {
+        for (const v of value) params.append(key, String(v));
+      } else {
+        params.append(key, String(value));
+      }
+    }
+    return `?${params.toString()}`;
   }
 
   /**
@@ -183,7 +206,13 @@ export class IdempotencyMiddleware implements NestMiddleware {
 
     this.logger.debug(`Replaying idempotent response for key=${rawKey}`);
     res.setHeader('X-Idempotent-Replayed', 'true');
-    res.status(entry.status).json(entry.body);
+    // #995 — a body cached from res.send() may be a plain string; replay it
+    // the same way so we don't change its Content-Type to JSON.
+    if (typeof entry.body === 'string') {
+      res.status(entry.status).send(entry.body);
+    } else {
+      res.status(entry.status).json(entry.body);
+    }
     return true;
   }
 
@@ -219,8 +248,10 @@ export class IdempotencyMiddleware implements NestMiddleware {
     // Intercept the response so we can cache it before it is sent. The lock
     // is released only after the cache write settles, so waiters polling for
     // the cached entry never observe "no lock and no cache" for a success.
-    const originalJson = res.json.bind(res);
-    res.json = (body: unknown) => {
+    // #995 — res.send is wrapped the same way as res.json so handlers that
+    // call res.send(...) directly (e.g. with a pre-stringified body) are
+    // cached too, instead of silently bypassing the cache on every retry.
+    const cacheAndForward = (body: unknown, originalFn: (body: unknown) => Response): Response => {
       // Only cache successful responses (2xx) to avoid caching transient errors.
       if (res.statusCode >= 200 && res.statusCode < 300 && !released) {
         released = true;
@@ -234,8 +265,14 @@ export class IdempotencyMiddleware implements NestMiddleware {
           )
           .finally(() => this.releaseLock(lockKey, lockToken, rawKey));
       }
-      return originalJson(body);
+      return originalFn(body);
     };
+
+    const originalJson = res.json.bind(res);
+    res.json = (body: unknown) => cacheAndForward(body, originalJson);
+
+    const originalSend = res.send.bind(res);
+    res.send = (body: unknown) => cacheAndForward(body, originalSend);
 
     // Non-JSON, non-2xx, or aborted responses: release the lock so a retry
     // (or a waiting concurrent request) can proceed.
