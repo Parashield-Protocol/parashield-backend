@@ -30,7 +30,11 @@ model Policy {
   updatedAt     DateTime  @updatedAt
   claims        Claim[]
 
-  @@unique([policyholder, productId, oracleKey])
+  // #1083 — (policyholder, productId, oracleKey) is only unique while the policy is
+  // live (ACTIVE/PROCESSING); a terminal policy must not block a repurchase of the
+  // same product+oracleKey. Prisma's @@unique can't express the WHERE clause this
+  // needs, so — like Claim.policyId above — it's a partial unique index added via
+  // raw migration 20261218000000_policy_active_unique_partial instead.
   @@unique([txHash])
   @@index([policyholder])
   @@index([status])
