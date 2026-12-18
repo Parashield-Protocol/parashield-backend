@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, GoneException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, PolicyStatus, ProductStatus, Product } from '@prisma/client';
+import { Prisma, PolicyStatus, ProductStatus, Product, ClaimStatus } from '@prisma/client';
 import { TransactionBuilder, Transaction, Address, Operation, rpc as StellarRpc, scValToNative, nativeToScVal } from '@stellar/stellar-sdk';
 import { StellarService } from '../stellar/stellar.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -1046,7 +1046,15 @@ export class PolicyService {
     );
 
     const result = await this.prisma.policy.updateMany({
-      where: { id: policyId, status: PolicyStatus.ACTIVE },
+      // #1082 — also require no in-flight claim. Without this, a claim can be
+      // inserted PENDING (policy still ACTIVE) and then this cancel races it:
+      // the policy is cancelled here while the claim goes on to PROCESSING/PAID
+      // against a policy that is no longer active.
+      where: {
+        id: policyId,
+        status: PolicyStatus.ACTIVE,
+        claims: { none: { status: { in: [ClaimStatus.PENDING, ClaimStatus.PROCESSING] } } },
+      },
       data:  { status: PolicyStatus.CANCELLED, version: { increment: 1 } },
     });
     if (result.count === 0) {
