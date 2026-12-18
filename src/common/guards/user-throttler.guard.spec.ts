@@ -74,4 +74,15 @@ describe('UserThrottlerGuard differentiated limits', () => {
       'rate:user:GBOB',
     ]);
   });
+
+  it('uses the socket peer instead of a proxy-supplied IP when available', async () => {
+    await guard.run(requestProps({
+      ip: '198.51.100.20',
+      socket: { remoteAddress: '10.0.0.8' },
+      headers: { 'x-forwarded-for': '198.51.100.20' },
+    }));
+    expect(increment).toHaveBeenCalledWith(
+      'rate:ip:10.0.0.8', 60_000, 60, 60_000, 'default',
+    );
+  });
 });
