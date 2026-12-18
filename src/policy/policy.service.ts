@@ -403,6 +403,8 @@ export class PolicyService {
           coverageXlm:  dto.coverageXlm,
           premiumPaid,
           ...rateSnapshot,
+          triggerThreshold:  product.threshold,
+          triggerComparison: product.comparison,
           oracleKey:    dto.oracleKey,
           startTime:    now,
           endTime,

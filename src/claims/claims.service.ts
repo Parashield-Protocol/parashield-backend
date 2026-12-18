@@ -414,7 +414,9 @@ export class ClaimsService {
     // for manual review and revert the atomic gate so the policy can be retried.
     let threshold: bigint;
     try {
-      threshold = parseDecimalScaled(product.threshold);
+      // #1051 — prefer the trigger snapshot taken when the policy was sold; fall back to
+      // the live product only for policies created before snapshots existed.
+      threshold = parseDecimalScaled(policy.triggerThreshold?.toString() ?? product.threshold);
     } catch {
       this.logger.error(
         `Product ${policy.productId} has non-numeric threshold "${product.threshold}" — cannot evaluate trigger for policy ${policyId}, marking claim FAILED for manual review`,
@@ -451,7 +453,7 @@ export class ClaimsService {
       await this.policyStateCache?.invalidate(policyId);
       return CLAIM_RESULT.FAILED;
     }
-    const comparison = product.comparison;
+    const comparison = policy.triggerComparison ?? product.comparison;
 
     // #712 — Compare the exact scaled values. Semantics are unchanged: 'LessThan'
     // triggers strictly below the threshold, otherwise strictly above; a reading
@@ -850,6 +852,18 @@ export class ClaimsService {
           throw new ConflictException({ message: `Policy ${policyId} changed while the claim was being submitted`, errorCode: ErrorCode.CLAIM_CONCURRENT_MODIFICATION });
         }
 
+        // #1050 — re-read the coverage limit inside the transaction: an admin may have
+        // lowered coverageMax after the check above, before this insert.
+        const liveProduct = await tx.product.findUnique({
+          where: { id: policy.productId },
+          select: { coverageMax: true },
+        });
+        if (liveProduct && policy.coverageXlm.gt(liveProduct.coverageMax)) {
+          throw new BadRequestException(
+            'Claim amount ' + policy.coverageXlm.toString() + ' exceeds the policy coverage limit of ' + liveProduct.coverageMax.toString(),
+          );
+        }
+
         // Duplicate claim guard: prevent double payouts or duplicate in-flight submissions
         const existingClaim = await tx.claim.findFirst({
           where: {
@@ -1082,7 +1096,22 @@ export class ClaimsService {
     this.logger.log(`get_claim: ${claimId}`);
     const claim = await this.prisma.claim.findUnique({
       where: { id: claimId },
-      include: { policy: true },
+      // #1049 — load only the policy columns the summary uses, not the full row.
+      include: {
+        policy: {
+          select: {
+            id: true,
+            productId: true,
+            policyholder: true,
+            coverageXlm: true,
+            premiumPaid: true,
+            oracleKey: true,
+            startTime: true,
+            endTime: true,
+            status: true,
+          },
+        },
+      },
     });
     if (!claim) return null;
     if (viewerWallet && claim.claimant !== viewerWallet) {
