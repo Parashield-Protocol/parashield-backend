@@ -1,4 +1,5 @@
 import { ConsoleLogger, LogLevel } from '@nestjs/common';
+import { getRequestId } from './request-context';
 
 /**
  * JsonLogger — structured JSON log output (#352).
@@ -37,9 +38,13 @@ export class JsonLogger extends ConsoleLogger {
       timestamp: new Date().toISOString(),
       level:     logLevel,
       context,
+      // AsyncLocalStorage preserves the request correlation ID through awaited
+      // work. Background workers have no HTTP request, so retain a stable
+      // worker marker instead of emitting an uncorrelatable log record.
+      request_id: getRequestId() ?? 'worker',
       message:   typeof message === 'string' ? message : this.stringifyMessageForJson(message),
     };
-    return `${JSON.stringify(entry)}\n`;
+    return `${JSON.stringify(entry, (_key, val) => typeof val === 'bigint' ? val.toString() : val)}\n`;
   }
 
   private stringifyMessageForJson(message: unknown): string {
@@ -47,7 +52,7 @@ export class JsonLogger extends ConsoleLogger {
       return message.stack ?? message.message;
     }
     try {
-      return JSON.stringify(message);
+      return JSON.stringify(message, (_key, val) => typeof val === 'bigint' ? val.toString() : val);
     } catch {
       return String(message);
     }

@@ -81,7 +81,14 @@ export class OracleController {
   @ApiErrorResponse(404, 'No oracle reading found for the requested key.', undefined, 'No reading found for the requested key.')
   @ApiErrorResponse(429, 'Rate limit exceeded (60 req / 60 s).', undefined, 'Too many requests. Please try again later.')
   async getReadingByKey(@Query("key") key: string) {
-    const decoded = decodeURIComponent(key ?? "");
+    // #859 — malformed percent-encoding (e.g. %ZZ) makes decodeURIComponent
+    // throw a URIError; surface it as a 400 rather than a 500.
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(key ?? "");
+    } catch {
+      throw new BadRequestException("Invalid oracle key: malformed percent-encoding.");
+    }
     if (!isValidOracleKeyFormat(decoded)) {
       throw new BadRequestException(
         `Invalid oracle key format. Expected ${ORACLE_KEY_FORMAT_DESCRIPTION}.`,
@@ -228,6 +235,9 @@ export class OracleController {
   @ApiResponse({ status: 201, description: "Returns the fetched oracle reading" })
   @ApiErrorResponse(401, 'Operator API key (x-api-key) or admin bearer token required.', undefined, 'Missing or invalid operator API key')
   async fetchRainfall(@Body() dto: OracleFeedRequestDto) {
+    if (!Number.isInteger(dto.month) || dto.month < 1 || dto.month > 12) {
+      throw new BadRequestException('month must be an integer between 1 and 12');
+    }
     const reading = await this.oracle.fetchRainfall(
       dto.lat,
       dto.lng,

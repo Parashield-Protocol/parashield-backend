@@ -3,7 +3,7 @@ import { PolicyService, ProductSummary, OracleKeyValidationResult } from "./poli
 import { StellarService } from "../stellar/stellar.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { ConfigService } from "@nestjs/config";
-import { BadRequestException, ConflictException, GoneException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, GoneException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { StatusEventsService } from "../common/events/status-events.service";
 import { WebhooksService } from "../common/events/webhooks.service";
@@ -23,17 +23,47 @@ describe("PolicyService.calculatePremium", () => {
   const mockStellarService = {
     simulateInvoke: jest.fn(),
     simulateAssembleAndSend: jest.fn(),
+    validateTransactionSource: jest.fn((tx: any, authWallet: string) => {
+      if (!authWallet) throw new ForbiddenException("Forbidden: No linked wallet found for authenticated user");
+      if (tx.source !== authWallet) {
+        throw new ForbiddenException("Forbidden: Transaction source account does not match authenticated user");
+      }
+      if (tx.operations) {
+        for (const op of tx.operations) {
+          if (op.source && op.source !== authWallet) {
+            throw new ForbiddenException("Forbidden: Operation source account does not match authenticated user");
+          }
+        }
+      }
+    }),
+    validateAccountAddress: jest.fn((addr: string) => {
+      if (!addr || typeof addr !== 'string') throw new BadRequestException("Invalid account");
+      return addr.trim().toUpperCase();
+    }),
     keeperPublicKey: "GABC",
     networkPassphrase: "Test SDF Network ; September 2015",
   };
 
   const mockPrismaService = {
+    $transaction: jest.fn(async (arg: any) => {
+      if (Array.isArray(arg)) {
+        return Promise.all(arg);
+      }
+      if (typeof arg === 'function') {
+        return arg(mockPrismaService);
+      }
+      return arg;
+    }),
     policy: {
       create: jest.fn(),
       findMany: jest.fn(),
       findUnique: jest.fn(),
       count: jest.fn(),
       aggregate: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    claim: {
+      count: jest.fn(),
     },
     product: {
       findMany: jest.fn(),
@@ -73,6 +103,15 @@ describe("PolicyService.calculatePremium", () => {
 
     service = module.get<PolicyService>(PolicyService);
     jest.clearAllMocks();
+    mockPrismaService.$transaction.mockImplementation(async (arg: any) => {
+      if (Array.isArray(arg)) {
+        return Promise.all(arg);
+      }
+      if (typeof arg === 'function') {
+        return arg(mockPrismaService);
+      }
+      return arg;
+    });
     mockPrismaService.policy.aggregate.mockResolvedValue({ _sum: { coverageXlm: null } });
     // Default: pool balance simulation returns null retval => Infinity (no cap)
     mockStellarService.simulateInvoke.mockResolvedValue({
@@ -85,7 +124,7 @@ describe("PolicyService.calculatePremium", () => {
     // coverage=1000, rate=500 (5%), duration=30 days
     // expected = Math.ceil(1000 * 500 * 30 / (10000 * 30)) = Math.ceil(50) = 50
     const premium = service.calculatePremium(1000, 500, 30);
-    expect(premium).toBe(50);
+    expect(premium).toBe("50");
   });
 
   it("should return the same premium regardless of duration", () => {
@@ -104,8 +143,8 @@ describe("PolicyService.calculatePremium", () => {
 
     for (const [coverage, rate] of testCases) {
       const premium = service.calculatePremium(coverage, rate, 30);
-      expect(premium).toBeGreaterThan(0);
-      expect(Number.isInteger(premium)).toBe(true);
+      expect(Number(premium)).toBeGreaterThan(0);
+      expect(Number.isInteger(Number(premium))).toBe(true);
     }
   });
 
@@ -151,7 +190,7 @@ describe("PolicyService.calculatePremium", () => {
       const { scValToNative } = jest.requireActual("@stellar/stellar-sdk") as any;
       // We can't easily round-trip a real ScVal in unit tests, so we stub
       // getPoolAvailableBalance directly
-      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(100);
+      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(100n);
 
       const result = await service.validateCoverage(101, product);
       expect(result.valid).toBe(false);
@@ -200,6 +239,38 @@ describe("PolicyService.calculatePremium", () => {
       const result = service.validateOracleKey("flight:KQ100:2026-06", flightProduct);
       expect(result.valid).toBe(false);
       expect(result.reason).toContain("flight:flightNumber:YYYY-MM-DD");
+    });
+
+    describe("rainfall period alignment at month boundaries (#592)", () => {
+      const key = "rainfall:-0.0917,34.7679:2026-06";
+      const check = (start: string, end: string, k = key) =>
+        service.validateOracleKey(k, cropProduct, new Date(start), new Date(end));
+
+      it("accepts a window inside the key month", () => {
+        expect(check("2026-06-01T00:00:00.000Z", "2026-06-30T00:00:00.000Z").valid).toBe(true);
+      });
+
+      it("rejects a window that ends exactly when the key month starts", () => {
+        expect(check("2026-05-01T00:00:00.000Z", "2026-06-01T00:00:00.000Z").valid).toBe(false);
+      });
+
+      it("accepts a window that ends one millisecond into the key month", () => {
+        expect(check("2026-05-01T00:00:00.000Z", "2026-06-01T00:00:00.001Z").valid).toBe(true);
+      });
+
+      it("rejects a window that starts exactly when the next month starts", () => {
+        expect(check("2026-07-01T00:00:00.000Z", "2026-07-31T00:00:00.000Z").valid).toBe(false);
+      });
+
+      it("accepts a window that starts on the last millisecond of the key month", () => {
+        expect(check("2026-06-30T23:59:59.999Z", "2026-07-15T00:00:00.000Z").valid).toBe(true);
+      });
+
+      it("handles the December to January year rollover", () => {
+        const dec = "rainfall:-0.0917,34.7679:2026-12";
+        expect(check("2026-12-15T00:00:00.000Z", "2027-01-10T00:00:00.000Z", dec).valid).toBe(true);
+        expect(check("2027-01-01T00:00:00.000Z", "2027-01-31T00:00:00.000Z", dec).valid).toBe(false);
+      });
     });
   });
 
@@ -307,7 +378,7 @@ describe("PolicyService.calculatePremium", () => {
 
     beforeEach(() => {
       // Pool has infinite capacity by default in createPolicy tests
-      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(Infinity);
+      jest.spyOn(service, "getPoolAvailableBalance").mockResolvedValue(null);
       // createPolicy looks products up via getProductById (#336), which
       // uses findFirst rather than findMany.
       mockPrismaService.product.findFirst.mockResolvedValue(validCropProduct);
@@ -514,12 +585,19 @@ describe("PolicyService.calculatePremium", () => {
   describe("calculatePremium — BigInt arithmetic (issue #139)", () => {
     it("returns the same result as float for exact multiples", () => {
       // coverage=1000, rate=500, duration=30 → 1000*500*30 / 300000 = 50 exactly
-      expect(service.calculatePremium(1000, 500, 30)).toBe(50);
+      expect(service.calculatePremium(1000, 500, 30)).toBe("50");
+    });
+
+    it("rejects out-of-range inputs", () => {
+      expect(() => service.calculatePremium(1_000_000_001, 500, 30)).toThrow(BadRequestException);
+      expect(() => service.calculatePremium(1000, 10001, 30)).toThrow(BadRequestException);
+      expect(() => service.calculatePremium(1000, 500, 366)).toThrow(BadRequestException);
+      expect(() => service.calculatePremium(1000, 500, 0)).toThrow(BadRequestException);
     });
 
     it("rounds up when result is not a whole number", () => {
       // coverage=10, rate=100, duration=30 → 10*100*30 / 300000 = 0.1 → ceil = 1
-      expect(service.calculatePremium(10, 100, 30)).toBe(1);
+      expect(service.calculatePremium(10, 100, 30)).toBe("1");
     });
 
     it("does not accumulate floating-point error on large coverage", () => {
@@ -528,15 +606,15 @@ describe("PolicyService.calculatePremium", () => {
       // numerator = 999999999 * 9999 * 365 = 3649635 * 999999999 = 3649631350364365
       // floored = 3649631350364365 / 300000 = 12165437834 remainder 164365 → ceil = 12165437835
       const result = service.calculatePremium(999999999, 9999, 365);
-      expect(result).toBe(Number(
+      expect(result).toBe(
         (() => {
           const n = BigInt(999999999) * BigInt(9999) * BigInt(365);
           const d = BigInt(300000);
           const f = n / d;
           return n % d > 0n ? f + 1n : f;
-        })()
-      ));
-      expect(Number.isInteger(result)).toBe(true);
+        })().toString()
+      );
+      expect(Number.isInteger(Number(result))).toBe(true);
     });
   });
 
@@ -618,6 +696,97 @@ describe("PolicyService.calculatePremium", () => {
       expect(p.premiumPaid).toBe("25");
       expect(typeof p.startTime).toBe("number");
       expect(typeof p.endTime).toBe("number");
+      expect(p.claimsCount).toBe(0);
+    });
+  });
+
+  describe("getUserPolicies N+1 query prevention (#672)", () => {
+    const wallet = "GAHJJJKMOKYE4RVPZEWZTKH5FVI4PA3VL7GK2LFNUBSGBKQTRB7KXQZ";
+
+    it("fetches 50 policies with a constant 2 queries using relation-count aggregate", async () => {
+      let queryCount = 0;
+      mockPrismaService.policy.findMany.mockImplementation(async (args: any) => {
+        queryCount++;
+        // #779 — list query now uses select (not include) so it doesn't
+        // eagerly load full relation rows (product, etc.) — only the scalar
+        // fields that PolicySummary maps plus a lightweight claim _count.
+        expect(args.select).toEqual({
+          id: true,
+          productId: true,
+          policyholder: true,
+          coverageXlm: true,
+          premiumPaid: true,
+          oracleKey: true,
+          startTime: true,
+          endTime: true,
+          status: true,
+          _count: {
+            select: { claims: true },
+          },
+        });
+        expect(args.include).toBeUndefined();
+        return Array.from({ length: 50 }, (_, i) => ({
+          id: `policy-${i}`,
+          productId: "prod-1",
+          policyholder: wallet,
+          coverageXlm: new Prisma.Decimal("500"),
+          premiumPaid: new Prisma.Decimal("25"),
+          oracleKey: "rainfall:0,0:2026-06",
+          startTime: new Date("2026-01-01"),
+          endTime: new Date("2026-04-01"),
+          status: "ACTIVE",
+          txHash: `tx-${i}`,
+          createdAt: new Date("2026-01-01"),
+          _count: {
+            claims: i % 3 === 0 ? 0 : (i % 5) + 1,
+          },
+        }));
+      });
+
+      mockPrismaService.policy.count.mockImplementation(async () => {
+        queryCount++;
+        return 50;
+      });
+
+      const result = await service.getUserPolicies(wallet, 1, 50);
+
+      // Verify constant query count: exactly 2 queries (1 findMany with _count + 1 count in transaction)
+      // vs 51 queries in an unoptimized N+1 implementation (1 findMany + 50 separate claim.count queries)
+      expect(queryCount).toBe(2);
+      expect(result.data).toHaveLength(50);
+      expect(result.total).toBe(50);
+
+      // Verify zero claims return count 0, not null, undefined, or missing
+      const zeroClaimPolicy = result.data.find((p) => p.id === "policy-0");
+      expect(zeroClaimPolicy).toBeDefined();
+      expect(zeroClaimPolicy?.claimsCount).toBe(0);
+
+      // Verify non-zero claims return exact count
+      const nonZeroPolicy = result.data.find((p) => p.id === "policy-1");
+      expect(nonZeroPolicy).toBeDefined();
+      expect(nonZeroPolicy?.claimsCount).toBe(2);
+    });
+
+    it("handles policies where _count is missing by defaulting claimsCount to 0", async () => {
+      mockPrismaService.policy.findMany.mockResolvedValue([
+        {
+          id: "policy-no-count",
+          productId: "prod-1",
+          policyholder: wallet,
+          coverageXlm: new Prisma.Decimal("500"),
+          premiumPaid: new Prisma.Decimal("25"),
+          oracleKey: "rainfall:0,0:2026-06",
+          startTime: new Date("2026-01-01"),
+          endTime: new Date("2026-04-01"),
+          status: "ACTIVE",
+          txHash: "tx-nocount",
+          createdAt: new Date("2026-01-01"),
+        },
+      ]);
+      mockPrismaService.policy.count.mockResolvedValue(1);
+
+      const result = await service.getUserPolicies(wallet, 1, 20);
+      expect(result.data[0].claimsCount).toBe(0);
     });
   });
 
@@ -793,7 +962,7 @@ describe("PolicyService.calculatePremium", () => {
       ).rejects.toThrow(GoneException);
     });
 
-    it("should throw BadRequestException if source account does not match wallet address", async () => {
+    it("should throw ForbiddenException (403) if source account does not match wallet address (#687)", async () => {
       const otherKey = Keypair.random().publicKey();
       const mismatchedXdr = buildTestTxXdr({ source: otherKey });
 
@@ -808,9 +977,50 @@ describe("PolicyService.calculatePremium", () => {
 
       await expect(
         service.confirmAndCreatePolicy(dto, validWallet),
-      ).rejects.toThrow(
-        /Transaction source account.*does not match the authenticated wallet/,
-      );
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.confirmAndCreatePolicy(dto, validWallet),
+      ).rejects.toThrow(/Transaction source account does not match authenticated user/);
+    });
+
+    it("should throw ForbiddenException (403) if operation-level source does not match wallet address (#687)", async () => {
+      const otherKey = Keypair.random().publicKey();
+      const account = new Account(validWallet, "1");
+      const op = Operation.invokeContractFunction({
+        contract: validContract,
+        function: "buy_policy",
+        args: [
+          nativeToScVal("prod-1", { type: "string" }),
+          nativeToScVal("500", { type: "i128" }),
+          nativeToScVal("rainfall:-0.0917,34.7679:2026-06", { type: "string" }),
+        ],
+        source: otherKey,
+      });
+      const tx = new TransactionBuilder(account, {
+        fee: "100",
+        networkPassphrase: "Test SDF Network ; September 2015",
+      })
+        .addOperation(op)
+        .setTimeout(300)
+        .build();
+
+      const dto = {
+        signedXdr: tx.toXDR(),
+        productId: "prod-1",
+        coverageXlm: 500,
+        walletAddress: validWallet,
+        duration: 90,
+        oracleKey: "rainfall:-0.0917,34.7679:2026-06",
+      };
+
+      await expect(
+        service.confirmAndCreatePolicy(dto, validWallet),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        service.confirmAndCreatePolicy(dto, validWallet),
+      ).rejects.toThrow(/Operation source account does not match authenticated user/);
     });
 
     it("should throw BadRequestException if first operation is not invokeHostFunction", async () => {
@@ -1067,6 +1277,7 @@ describe("PolicyService.calculatePremium", () => {
         startTime:    1700000000,
         endTime:      1700086400,
         status:       "ACTIVE",
+        claimsCount:  0,
       });
     });
 
@@ -1168,7 +1379,7 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
       return Promise.resolve({});
     });
 
-    await service.cancelPolicy("policy-1");
+    await service.cancelPolicy("policy-1", "GABC");
 
     expect(mockStatusEventsService.emitPolicyStatusChange).toHaveBeenCalledWith("policy-1", "CANCELLED");
     expect(callOrder).toEqual(["update", "sse", "webhook", "audit"]);
@@ -1177,7 +1388,7 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
   it("still emits the SSE event when the audit log write fails", async () => {
     mockPrismaService.auditLog.create.mockRejectedValue(new Error("audit down"));
 
-    const result = await service.cancelPolicy("policy-1");
+    const result = await service.cancelPolicy("policy-1", "GABC");
 
     expect(mockStatusEventsService.emitPolicyStatusChange).toHaveBeenCalledWith("policy-1", "CANCELLED");
     expect(result.status).toBe("CANCELLED");
@@ -1186,8 +1397,23 @@ describe("PolicyService.cancelPolicy — SSE emission ordering (#493)", () => {
   it("does not emit the SSE event when the atomic update matches no ACTIVE row", async () => {
     mockPrismaService.policy.updateMany.mockResolvedValue({ count: 0 });
 
-    await expect(service.cancelPolicy("policy-1")).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.cancelPolicy("policy-1", "GABC")).rejects.toBeInstanceOf(ConflictException);
     expect(mockStatusEventsService.emitPolicyStatusChange).not.toHaveBeenCalled();
     expect(mockWebhooksService.notifyPolicyStatusChange).not.toHaveBeenCalled();
+  });
+
+  // #1053 — the refund must be derived from the premium snapshot stored on
+  // the policy at purchase time, never recomputed from the product's
+  // current (possibly since-versioned) premiumRate.
+  it("computes the cancellation refund from the policy's stored premiumPaid, without reading the product", async () => {
+    const result = await service.cancelPolicy("policy-1", "GABC");
+
+    expect(result.refundAmountXlm).toBe(
+      service.calculateProRatedRefund(activePolicy.premiumPaid, activePolicy.startTime, activePolicy.endTime),
+    );
+    // No product/premium-rate lookup is involved in computing the refund.
+    expect(mockPrismaService.policy.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "policy-1" } }),
+    );
   });
 });

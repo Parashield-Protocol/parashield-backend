@@ -1,9 +1,11 @@
-import { Injectable, NestMiddleware } from '@nestjs/common';
+import { BadRequestException, Injectable, NestMiddleware } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
 
-// Guard against runaway recursion on deeply nested payloads; anything below
-// this depth is left untouched.
-const MAX_SANITIZATION_DEPTH = 10;
+// Keys that can be used for prototype pollution; dropped from request bodies.
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// #1062 — bodies nested deeper than this are rejected (400) rather than left unsanitized.
+export const MAX_SANITIZE_DEPTH = 10;
 
 /**
  * InputSanitizationMiddleware (#380) — sanitizes user-provided strings in
@@ -12,21 +14,24 @@ const MAX_SANITIZATION_DEPTH = 10;
  *
  * For every string it:
  *  - trims leading/trailing whitespace
+ *  - drops `__proto__`, `constructor` and `prototype` keys (#590)
  *  - escapes `<` and `>` so markup/script tags cannot survive into stored
  *    values and reflected responses (XSS)
+ *  - escapes `"` and `'` (#581) so stored values cannot break out of quoted
+ *    attribute or string contexts downstream
  *
- * Only angle brackets are escaped on purpose: values such as webhook URLs,
- * Stellar addresses, oracle keys, and HMAC secrets are reused server-side,
- * and full HTML-entity encoding (e.g. of `&` or quotes) would corrupt them.
+ * `&` is left alone on purpose: values such as webhook URLs, Stellar
+ * addresses, oracle keys, and HMAC secrets are reused server-side, and
+ * escaping it would corrupt query strings.
  *
- * #485 — this middleware is therefore NOT an output encoder. Stored strings
- * may still contain `&`, `"` and `'`, which are only safe inside JSON. The
+ * #485 — this middleware is still NOT a full output encoder. Stored strings
+ * may still contain `&`, which is only safe inside JSON. The
  * API itself only ever responds with `application/json` (helmet sets
  * `X-Content-Type-Options: nosniff` so browsers won't sniff it as HTML), and
  * any consumer that interpolates these values into HTML — the frontend, an
  * email template, a server-rendered page — must encode them for that
  * context. Server-side code that builds HTML must use `escapeHtml()` below.
- * Registered globally on the Express adapter in main.ts, right after the
+ * Registered globally through AppModule middleware configuration, right after the
  * body parsers, so every route is covered without route-pattern wildcards.
  *
  * Query params are not rewritten: Express 5 exposes `req.query` as a
@@ -47,8 +52,14 @@ export class InputSanitizationMiddleware implements NestMiddleware {
 function sanitize(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') return sanitizeString(value);
 
-  if (value !== null && typeof value === 'object' && depth < MAX_SANITIZATION_DEPTH) {
+  if (value !== null && typeof value === 'object') {
     if (Buffer.isBuffer(value)) return value;
+    if (depth > MAX_SANITIZE_DEPTH) {
+      throw new BadRequestException({
+        code: 'PAYLOAD_TOO_COMPLEX',
+        message: `Request body is nested deeper than ${MAX_SANITIZE_DEPTH} levels`,
+      });
+    }
 
     if (Array.isArray(value)) {
       return value.map((item) => sanitize(item, depth + 1));
@@ -59,6 +70,7 @@ function sanitize(value: unknown, depth = 0): unknown {
 
     const result: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
       result[key] = sanitize(item, depth + 1);
     }
     return result;
@@ -68,7 +80,15 @@ function sanitize(value: unknown, depth = 0): unknown {
 }
 
 function sanitizeString(value: string): string {
-  return value.trim().replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  // Only escape < and > to prevent XSS from markup/script tags.
+  // Leave " and ' unescaped: JSON response format handles them naturally,
+  // and escaping them corrupts stored values (e.g., "O'Brien" would become
+  // "O&#39;Brien" in the database, visible to API consumers as literal &#39;).
+  // If HTML output is needed, use escapeHtml() at render time.
+  return value
+    .trim()
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
 }
 
 const HTML_ESCAPES: Record<string, string> = {

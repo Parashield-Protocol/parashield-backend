@@ -2,7 +2,10 @@ import {
   Injectable,
   Inject,
   Logger,
+  BadRequestException,
   ServiceUnavailableException,
+  OnApplicationShutdown,
+  OnModuleDestroy,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import axios from "axios";
@@ -97,10 +100,15 @@ export class CircuitBreaker {
   }
 
   private onFailure(error: unknown): void {
+    // Release the half-open probe slot on every failure, including the client
+    // errors below that do not count toward the threshold. Otherwise a failed
+    // probe that stays under the threshold leaves probeInFlight set and blocks
+    // every later request (#825).
+    this.probeInFlight = false;
     // Only count 5xx and network errors as circuit-breaking failures.
     // 4xx client errors (bad request, invalid key, etc.) indicate a caller
     // misconfiguration, not an upstream outage — opening the circuit on
-    #548 them would block all subsequent valid requests too.
+    // #548 them would block all subsequent valid requests too.
     const status = (error as any)?.response?.status;
     if (typeof status === "number" && status >= 400 && status < 500) {
       this.logger.warn(
@@ -129,6 +137,12 @@ export interface OracleReading {
   source: string;
   /** OK when the upstream returned real data, NO_DATA when the value is unknown (#171). */
   status?: "OK" | "NO_DATA";
+  /**
+   * #712 — Start of the idempotency bucket this reading was stored under. Set
+   * when a reading is loaded from the database; optional because upstream
+   * fetches build readings before they are persisted.
+   */
+  bucketStart?: Date;
 }
 
 /** Length of an oracle idempotency bucket in ms — matches the hourly cron cadence (#172). */
@@ -158,11 +172,45 @@ export const SANITY_BOUNDS = {
  * All values are expressed in 7-decimal fixed point to match Stellar asset precision.
  * Example: 32.4mm rainfall → 324_000_000 (multiply by 10^7)
  */
+interface BufferedReading {
+  reading: OracleReading;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+/**
+ * #820 — Delay before retrying a 429. `Retry-After` may be missing,
+ * non-numeric or an HTTP date; `parseInt` then yields NaN and
+ * `setTimeout(fn, NaN)` fires immediately, hammering the rate-limited
+ * endpoint. Use the header's seconds when it is a finite non-negative
+ * number, otherwise fall back to exponential backoff (2^attempt seconds).
+ */
+export function rateLimitRetryDelayMs(retryAfter: unknown, attempt: number): number {
+  const seconds =
+    typeof retryAfter === 'string' || typeof retryAfter === 'number'
+      ? parseInt(String(retryAfter), 10)
+      : NaN;
+  return Number.isFinite(seconds) && seconds >= 0
+    ? seconds * 1000
+    : Math.pow(2, attempt) * 1000;
+}
+
+/** Clock skew tolerated for reading timestamps before a reading counts as future-dated (#703). */
+const FUTURE_SKEW_TOLERANCE_SECONDS = 60;
+
 @Injectable()
-export class OracleService {
+export class OracleService implements OnApplicationShutdown, OnModuleDestroy {
   private readonly logger = new Logger(OracleService.name);
   private readonly openMeteoBreaker: CircuitBreaker;
   private readonly aviationStackBreaker: CircuitBreaker;
+
+  // #686 — Batching configuration and in-memory buffer
+  private readonly batchSize: number;
+  private readonly flushIntervalMs: number;
+  private readonly maxBufferSize: number;
+  private readonly buffer: BufferedReading[] = [];
+  private flushTimer: NodeJS.Timeout | null = null;
+  private isFlushing = false;
 
   constructor(
     private readonly config: ConfigService,
@@ -172,6 +220,56 @@ export class OracleService {
   ) {
     this.openMeteoBreaker = openMeteoBreaker;
     this.aviationStackBreaker = aviationStackBreaker;
+
+    // #686 — Read and validate batching configuration with documented defaults
+    const envBatchSize = config.get<string>('ORACLE_BATCH_SIZE');
+    if (envBatchSize !== undefined && envBatchSize !== '') {
+      const parsed = Number(envBatchSize);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1000) {
+        throw new Error('ORACLE_BATCH_SIZE must be a positive integer between 1 and 1000');
+      }
+      this.batchSize = parsed;
+    } else {
+      this.batchSize = 50;
+    }
+
+    const envFlushInterval = config.get<string>('ORACLE_FLUSH_INTERVAL_MS');
+    if (envFlushInterval !== undefined && envFlushInterval !== '') {
+      const parsed = Number(envFlushInterval);
+      if (!Number.isInteger(parsed) || parsed < 10 || parsed > 60000) {
+        throw new Error('ORACLE_FLUSH_INTERVAL_MS must be an integer between 10 and 60000');
+      }
+      this.flushIntervalMs = parsed;
+    } else {
+      this.flushIntervalMs = 1000;
+    }
+
+    const envMaxBuffer = config.get<string>('ORACLE_BUFFER_MAX_SIZE');
+    if (envMaxBuffer !== undefined && envMaxBuffer !== '') {
+      const parsed = Number(envMaxBuffer);
+      if (!Number.isInteger(parsed) || parsed < 10 || parsed > 10000) {
+        throw new Error('ORACLE_BUFFER_MAX_SIZE must be an integer between 10 and 10000');
+      }
+      this.maxBufferSize = parsed;
+    } else {
+      this.maxBufferSize = 1000;
+    }
+  }
+
+  getBatchSize(): number {
+    return this.batchSize;
+  }
+
+  getFlushIntervalMs(): number {
+    return this.flushIntervalMs;
+  }
+
+  getMaxBufferSize(): number {
+    return this.maxBufferSize;
+  }
+
+  getBufferSize(): number {
+    return this.buffer.length;
   }
 
   /**
@@ -183,7 +281,10 @@ export class OracleService {
     timestampSeconds: number,
     bucketMs: number = ORACLE_BUCKET_MS,
   ): Date {
-    const ms = timestampSeconds * 1000;
+    // Truncate to whole seconds before converting to ms so that a float input
+    // very close to a bucket boundary (e.g. 1719576599.9999) maps to the same
+    // bucket as its integer counterpart rather than slipping into the next one.
+    const ms = Math.trunc(timestampSeconds) * 1000;
     return new Date(Math.floor(ms / bucketMs) * bucketMs);
   }
 
@@ -208,18 +309,227 @@ export class OracleService {
     }
   }
 
-  /** Persist an OracleReading to the database. */
-  async persistReading(reading: OracleReading): Promise<void> {
-    if (
-      reading.confidence === 0 ||
-      reading.status === "NO_DATA" ||
-      reading.source === "mock"
-    ) {
-      this.logger.warn(
-        `Skipping persistence of mock/confidence-0 reading for key: ${reading.key}`,
-      );
+  /**
+   * Shared validation for persistReading and persistReadings (#821).
+   * Returns the first rule the reading breaks, with the log line to emit.
+   */
+  private validateReading(
+    reading: OracleReading,
+    nowSeconds: number,
+  ): { ok: true } | { ok: false; reason: "mock" | "invalid_confidence" | "future"; log: string } {
+    if (reading.confidence === 0 || reading.status === "NO_DATA" || reading.source === "mock") {
+      return { ok: false, reason: "mock", log: `Skipping persistence of mock/confidence-0 reading for key: ${reading.key}` };
+    }
+    if (!Number.isFinite(reading.confidence) || reading.confidence < 0 || reading.confidence > 100) {
+      return {
+        ok: false,
+        reason: "invalid_confidence",
+        log: `Rejecting reading with invalid confidence ${reading.confidence} for key: ${reading.key}`,
+      };
+    }
+    if (reading.timestamp > nowSeconds + FUTURE_SKEW_TOLERANCE_SECONDS) {
+      return {
+        ok: false,
+        reason: "future",
+        log: `Rejecting future-dated reading for key=${reading.key}: timestamp=${reading.timestamp} now=${nowSeconds}`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Persist multiple OracleReadings in batches (#686).
+   * Groups rows into chunks of batchSize and persists them in multi-query transactions.
+   */
+  async persistReadings(readings: OracleReading[]): Promise<void> {
+    if (!readings || readings.length === 0) return;
+
+    const validReadings: OracleReading[] = [];
+    const nowSeconds = Math.floor(Date.now() / 1000);
+
+    for (const reading of readings) {
+      const check = this.validateReading(reading, nowSeconds);
+      if (!check.ok) {
+        // Batches skip rejected readings rather than failing the whole batch (#804).
+        if ("reason" in check && check.reason === "mock") {
+          this.logger.warn(check.log);
+        } else if ("reason" in check) {
+          this.logger.error(check.log);
+        }
+        continue;
+      }
+      validReadings.push(reading);
+    }
+
+    if (validReadings.length === 0) return;
+
+    if (this.batchSize <= 1) {
+      for (const reading of validReadings) {
+        await this.executeSingleUpsert(reading);
+      }
       return;
     }
+
+    // Process in chunks of batchSize
+    for (let i = 0; i < validReadings.length; i += this.batchSize) {
+      const chunk = validReadings.slice(i, i + this.batchSize);
+      try {
+        await this.executeUpsertBatch(chunk);
+        for (const r of chunk) {
+          this.readingCache.delete(r.key);
+          this.logger.log(`OracleReading persisted: key=${r.key} value=${r.value}`);
+        }
+      } catch (batchErr) {
+        this.logger.error(
+          `Batch upsert failed for chunk of ${chunk.length} readings; falling back to individual inserts: ${(batchErr as Error).message}`,
+        );
+        // Fall back to individual inserts to isolate any single bad row
+        for (const r of chunk) {
+          try {
+            await this.executeSingleUpsert(r);
+          } catch (singleErr) {
+            this.logger.error(
+              `Individual upsert failed for key=${r.key}: ${(singleErr as Error).message}`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Persist an OracleReading to the database (buffered when batchSize > 1) (#686).
+   */
+  async persistReading(reading: OracleReading): Promise<void> {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const check = this.validateReading(reading, nowSeconds);
+    if (!check.ok) {
+      if ("reason" in check && check.reason === "mock") {
+        this.logger.warn(check.log);
+      } else if ("reason" in check) {
+        this.logger.error(check.log);
+      }
+      if ("reason" in check && check.reason === "future") {
+        // #703 — a future-dated reading would corrupt claim triggers, so the caller hears about it.
+        throw new BadRequestException(
+          `Reading timestamp ${reading.timestamp} is in the future (max ${FUTURE_SKEW_TOLERANCE_SECONDS}s clock skew allowed)`,
+        );
+      }
+      return;
+    }
+
+    // Direct insert when batchSize is 1 (matches legacy 1:1 behavior)
+    if (this.batchSize <= 1) {
+      await this.executeSingleUpsert(reading);
+      return;
+    }
+
+    // Backpressure / bounded capacity check
+    if (this.buffer.length >= this.maxBufferSize) {
+      this.logger.error(`Oracle buffer full (${this.buffer.length}/${this.maxBufferSize}); rejecting reading`);
+      throw new ServiceUnavailableException('Oracle reading buffer full; backpressure applied');
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      this.buffer.push({ reading, resolve, reject });
+      if (this.buffer.length >= this.batchSize) {
+        this.flushBuffer();
+      } else if (!this.flushTimer) {
+        this.flushTimer = setTimeout(() => this.flushBuffer(), this.flushIntervalMs);
+        if (typeof (this.flushTimer as any).unref === 'function') {
+          (this.flushTimer as any).unref();
+        }
+      }
+    });
+  }
+
+  /**
+   * Flush pending buffered readings to the database in chunks of batchSize (#686).
+   */
+  async flushBuffer(): Promise<void> {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+
+    if (this.buffer.length === 0 || this.isFlushing) {
+      return;
+    }
+
+    this.isFlushing = true;
+    try {
+      while (this.buffer.length > 0) {
+        const batch = this.buffer.splice(0, this.batchSize);
+        if (batch.length === 0) break;
+
+        const readings = batch.map((item) => item.reading);
+        try {
+          await this.executeUpsertBatch(readings);
+          for (const item of batch) {
+            this.readingCache.delete(item.reading.key);
+            this.logger.log(`OracleReading persisted: key=${item.reading.key} value=${item.reading.value}`);
+            item.resolve();
+          }
+        } catch (batchErr) {
+          this.logger.error(
+            `Batch upsert failed for ${readings.length} readings; falling back to individual inserts: ${(batchErr as Error).message}`,
+          );
+          // Fall back to individual inserts to isolate any single bad row
+          for (const item of batch) {
+            try {
+              await this.executeSingleUpsert(item.reading);
+              item.resolve();
+            } catch (singleErr) {
+              this.logger.error(
+                `Individual upsert failed for key=${item.reading.key}: ${(singleErr as Error).message}`,
+              );
+              item.reject(singleErr);
+            }
+          }
+        }
+      }
+    } finally {
+      this.isFlushing = false;
+      if (this.buffer.length > 0 && !this.flushTimer) {
+        this.flushTimer = setTimeout(() => this.flushBuffer(), this.flushIntervalMs);
+        if (typeof (this.flushTimer as any).unref === 'function') {
+          (this.flushTimer as any).unref();
+        }
+      }
+    }
+  }
+
+  private async executeUpsertBatch(readings: OracleReading[]): Promise<void> {
+    if (readings.length === 0) return;
+    const ops = readings.map((reading) =>
+      this.prisma.oracleReading.upsert({
+        where: {
+          key_source_bucket: {
+            key: reading.key,
+            source: reading.source,
+            bucketStart: this.bucketStartFor(reading.timestamp),
+          },
+        },
+        update: {
+          dataType: reading.dataType,
+          value: BigInt(reading.value),
+          confidence: reading.confidence,
+          submittedAt: new Date(),
+        },
+        create: {
+          dataType: reading.dataType,
+          key: reading.key,
+          value: BigInt(reading.value),
+          confidence: reading.confidence,
+          source: reading.source,
+          bucketStart: this.bucketStartFor(reading.timestamp),
+        },
+      }),
+    );
+    await this.prisma.$transaction(ops);
+  }
+
+  private async executeSingleUpsert(reading: OracleReading): Promise<void> {
     await this.prisma.oracleReading.upsert({
       where: {
         key_source_bucket: {
@@ -243,9 +553,26 @@ export class OracleService {
         bucketStart: this.bucketStartFor(reading.timestamp),
       },
     });
+    this.readingCache.delete(reading.key);
     this.logger.log(
       `OracleReading persisted: key=${reading.key} value=${reading.value}`,
     );
+  }
+
+  /**
+   * Flush on application shutdown through existing shutdown hooks (#686).
+   */
+  async onApplicationShutdown(signal?: string): Promise<void> {
+    this.logger.log(`OracleService shutting down (signal: ${signal || 'none'}) - flushing buffer`);
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    await this.flushBuffer();
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.onApplicationShutdown('module-destroy');
   }
 
   /**
@@ -321,11 +648,23 @@ export class OracleService {
       confidence: record.confidence,
       timestamp: Math.floor(record.submittedAt.getTime() / 1000),
       source: record.source,
+      // #712 — expose the bucket start so callers can report it as the reading time.
+      bucketStart: record.bucketStart,
     }));
   }
 
   /** Get the latest reading for a given oracle key from the database. */
+  // #727 — cache recent reads to avoid repeated identical queries.
+  private readonly readingCache = new Map<string, { value: OracleReading | null; expiresAt: number }>();
+  private static readonly READING_CACHE_TTL_MS = 30_000;
+
   async getLatestReading(key: string): Promise<OracleReading | null> {
+    // Check cache first (#727)
+    const cached = this.readingCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+
     // #265 — submittedAt alone has no guaranteed tiebreak on ties (plausible
     // under bulk/backfill writes or fast successive submissions), and this
     // result directly drives claim payout decisions. id is a stable secondary
@@ -335,16 +674,54 @@ export class OracleService {
       orderBy: [{ submittedAt: "desc" }, { id: "desc" }],
     });
 
-    if (!record) return null;
+    const result = record
+      ? {
+          dataType: record.dataType,
+          key: record.key,
+          value: record.value.toString(),
+          confidence: record.confidence,
+          timestamp: Math.floor(record.submittedAt.getTime() / 1000),
+          source: record.source,
+          // #712 — expose the bucket start so callers can report it as the reading time.
+          bucketStart: record.bucketStart,
+        }
+      : null;
 
-    return {
-      dataType: record.dataType,
-      key: record.key,
-      value: record.value.toString(),
-      confidence: record.confidence,
-      timestamp: Math.floor(record.submittedAt.getTime() / 1000),
-      source: record.source,
-    };
+    // Cache the result (#727)
+    this.readingCache.set(key, {
+      value: result,
+      expiresAt: Date.now() + OracleService.READING_CACHE_TTL_MS,
+    });
+
+    return result;
+  }
+
+  private async executeWithRateLimitBackoff<T>(
+    fn: () => Promise<T>,
+    maxRetries: number = 3,
+    initialDelayMs: number = 1000,
+  ): Promise<T> {
+    let lastError: any;
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      try {
+        return await fn();
+      } catch (error: any) {
+        lastError = error;
+        const status = error.response?.status;
+        if (status === 429) {
+          const delayMs = rateLimitRetryDelayMs(error.response?.headers?.['retry-after'], attempt);
+          this.logger.warn(
+            `Rate limited (429). Attempt ${attempt + 1}/${maxRetries}. Retrying in ${delayMs}ms`,
+          );
+          if (attempt < maxRetries - 1) {
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
+    throw lastError;
   }
 
   /** Fetch rainfall in mm for a lat/lng coordinate without persisting it. */
@@ -355,14 +732,15 @@ export class OracleService {
     month: number,
   ): Promise<OracleReading> {
     const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
-    const endDate = new Date(year, month, 0);
-    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getDate()}`;
+    const endDate = new Date(Date.UTC(year, month, 0));
+    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getUTCDate()}`;
+    const key = `rainfall:${lat},${lng}:${year}-${String(month).padStart(2, "0")}`;
 
     // Determine if the requested month is in the past relative to today.
     const today = new Date();
     const isPastMonth =
-      year < today.getFullYear() ||
-      (year === today.getFullYear() && month < today.getMonth() + 1);
+      year < today.getUTCFullYear() ||
+      (year === today.getUTCFullYear() && month < today.getUTCMonth() + 1);
 
     // Choose appropriate Open-Meteo endpoint.
     // - For past months, use /archive (historical observed data only)
@@ -372,9 +750,11 @@ export class OracleService {
       : `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&daily=precipitation_sum&start_date=${startDate}&end_date=${endStr}&timezone=UTC`;
 
     const res = await this.openMeteoBreaker.execute(() =>
-      axios.get<{
-        daily: { precipitation_sum: (number | null)[]; time: string[] };
-      }>(url, { timeout: 10_000 }),
+      this.executeWithRateLimitBackoff(() =>
+        axios.get<{
+          daily: { precipitation_sum: (number | null)[]; time: string[] };
+        }>(url, { timeout: 10_000 }),
+      ),
     );
 
     // Validate upstream response structure (#560).
@@ -423,12 +803,14 @@ export class OracleService {
     // Calculate confidence based on observed days coverage within the month.
     // For past months (all observed), this reflects data completeness.
     // For current month, this reflects how many observed days we have.
-    const daysInMonth = endDate.getDate();
+    const daysInMonth = endDate.getUTCDate();
     const observedCount = observedReadings.length;
     const coverage = observedCount / daysInMonth;
+    // Capped at 95, not 100: the top 5 points are reserved so that a complete
+    // month is never reported as fully certain, and the flight-delay reading
+    // uses the same ceiling (#826).
     const confidence = Math.round(coverage * 95);
 
-    const key = `rainfall:${lat},${lng}:${year}-${String(month).padStart(2, "0")}`;
     for (const daily of observedReadings) {
       this.assertWithinBounds("rainfall", daily, key);
     }
@@ -471,21 +853,25 @@ export class OracleService {
     month: number,
   ): Promise<OracleReading> {
     const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
-    const endDate = new Date(year, month, 0);
-    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getDate()}`;
+    const endDate = new Date(Date.UTC(year, month, 0));
+    const endStr = `${year}-${String(month).padStart(2, "0")}-${endDate.getUTCDate()}`;
+    const key = `temperature:${lat},${lng}:${year}-${String(month).padStart(2, "0")}`;
 
     const today = new Date();
     const isPastMonth =
-      year < today.getFullYear() ||
-      (year === today.getFullYear() && month < today.getMonth() + 1);
+      year < today.getUTCFullYear() ||
+      (year === today.getUTCFullYear() && month < today.getUTCMonth() + 1);
 
     const url = isPastMonth
       ? `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lng}&daily=temperature_2m_max&start_date=${startDate}&end_date=${endStr}&timezone=UTC`
       : `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&daily=temperature_2m_max&start_date=${startDate}&end_date=${endStr}&timezone=UTC`;
+
     const res = await this.openMeteoBreaker.execute(() =>
-      axios.get<{
-        daily: { temperature_2m_max: (number | null)[]; time: string[] };
-      }>(url, { timeout: 10_000 }),
+      this.executeWithRateLimitBackoff(() =>
+        axios.get<{
+          daily: { temperature_2m_max: (number | null)[]; time: string[] };
+        }>(url, { timeout: 10_000 }),
+      ),
     );
 
     // Validate upstream response structure (#560).
@@ -516,11 +902,10 @@ export class OracleService {
     const avgTemp =
       temps.length > 0 ? temps.reduce((a, b) => a + b, 0) / temps.length : 0;
 
-    const expectedDays = endDate.getDate();
+    const expectedDays = endDate.getUTCDate();
     const coverage = temps.length / expectedDays;
     const confidence = Math.round(coverage * 95);
 
-    const key = `temperature:${lat},${lng}:${year}-${String(month).padStart(2, "0")}`;
     // Only validate observed data — an empty window legitimately yields 0 with
     // confidence 0 and is filtered by the worker's confidence gate.
     if (temps.length > 0) {
@@ -575,14 +960,16 @@ export class OracleService {
     }
     const url = `https://api.aviationstack.com/v1/flights?flight_iata=${flightNumber}&flight_date=${date}`;
     const res = await this.aviationStackBreaker.execute(() =>
-      axios.get<{
-        data?: Array<{ departure?: { delay?: number | null } | null } | null>;
-      }>(url, {
-        timeout: 10_000,
-        headers: {
-          'Authorization': `Bearer ${apiKey}`
-        }
-      }),
+      this.executeWithRateLimitBackoff(() =>
+        axios.get<{
+          data?: Array<{ departure?: { delay?: number | null; actual?: string | null } | null } | null>;
+        }>(url, {
+          timeout: 10_000,
+          headers: {
+            'Authorization': `Bearer ${apiKey}`
+          }
+        }),
+      ),
     );
     const key = `flight:${flightNumber}:${date}`;
 
@@ -636,7 +1023,9 @@ export class OracleService {
       dataType: "flight",
       key,
       value: BigInt(Math.round(delay * 1e7)).toString(),
-      confidence: 95,
+      // A measured departure time (`actual`) is authoritative; a delay with
+      // no actual time is derived from schedule/estimate, so it is less certain.
+      confidence: flight?.departure?.actual ? 95 : 60,
       timestamp: Math.floor(Date.now() / 1000),
       source: "aviationstack",
       status: "OK",

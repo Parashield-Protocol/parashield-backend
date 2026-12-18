@@ -18,6 +18,7 @@ describe('AuthMiddleware', () => {
 
   function mockResponse() {
     const res: any = {};
+    res.setHeader = jest.fn().mockReturnValue(res);
     res.status = jest.fn().mockReturnValue(res);
     res.json = jest.fn().mockReturnValue(res);
     return res;
@@ -38,7 +39,7 @@ describe('AuthMiddleware', () => {
         delete: jest.fn().mockResolvedValue(undefined),
       },
     };
-    middleware = new AuthMiddleware(mockPrisma as unknown as PrismaService);
+    middleware = new AuthMiddleware(mockPrisma as unknown as PrismaService, { get: jest.fn().mockResolvedValue(null), del: jest.fn().mockResolvedValue(0) } as any);
   });
 
   it('passes through anonymous requests with no wallet auth headers', async () => {
@@ -53,7 +54,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('authenticates a valid signature against an unexpired, matching challenge', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -70,8 +71,12 @@ describe('AuthMiddleware', () => {
 
     expect(next).toHaveBeenCalled();
     expect(req.wallet).toBe(address);
-    // One-time use: the nonce must be invalidated after a successful auth.
-    expect(mockPrisma.authChallenge.delete).toHaveBeenCalledWith({ where: { walletAddress: address } });
+    // #1084 — one-time use: the nonce is atomically fetched-and-deleted
+    // (not just read) before the signature is even checked.
+    expect(mockPrisma.authChallenge.delete).toHaveBeenCalledWith({
+      where:  { walletAddress: address },
+      select: { nonce: true, expiresAt: true },
+    });
   });
 
   // #179/#182 — the guarantee the whole challenge/response design rests on:
@@ -86,18 +91,18 @@ describe('AuthMiddleware', () => {
     const res = mockResponse();
     const next = jest.fn();
 
-    // First attempt: challenge still exists.
-    mockPrisma.authChallenge.findUnique.mockResolvedValueOnce({
+    // First attempt: challenge still exists, so delete() returns it.
+    mockPrisma.authChallenge.delete.mockResolvedValueOnce({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
     await middleware.use(req, res, next);
     expect(next).toHaveBeenCalledTimes(1);
 
-    // Replay: the real DB row is gone after the delete() above, so the
-    // lookup now returns null — exactly what the middleware would see on
-    // a genuine replay attempt.
-    mockPrisma.authChallenge.findUnique.mockResolvedValueOnce(null);
+    // Replay: the row is already gone after the delete() above, so the
+    // second delete() attempt finds nothing — exactly what the middleware
+    // would see on a genuine replay attempt.
+    mockPrisma.authChallenge.delete.mockResolvedValueOnce(null);
     const replayRes = mockResponse();
     const replayNext = jest.fn();
     await middleware.use(requestWith({ ...req.headers }), replayRes, replayNext);
@@ -107,7 +112,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('rejects a signature that does not match the stored nonce', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -123,11 +128,12 @@ describe('AuthMiddleware', () => {
     await middleware.use(req, res, next);
 
     expect(next).not.toHaveBeenCalled();
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store, no-cache');
     expect(res.status).toHaveBeenCalledWith(401);
   });
 
   it('rejects an expired challenge', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() - 1000),
     });
@@ -147,7 +153,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('rejects a signature from a different keypair than the claimed address', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -170,7 +176,7 @@ describe('AuthMiddleware', () => {
   it('#365 — uses timingSafeEqual for constant-time nonce comparison', async () => {
     const timingSafeEqualSpy = jest.spyOn(crypto, 'timingSafeEqual');
 
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -189,5 +195,49 @@ describe('AuthMiddleware', () => {
     expect(next).toHaveBeenCalled();
 
     timingSafeEqualSpy.mockRestore();
+  });
+
+  it('#818 — rejects a secret key (S...) in x-wallet-address without logging or looking it up', async () => {
+    const secret = keypair.secret();
+    const warnSpy = jest.spyOn((middleware as any).logger, 'warn').mockImplementation(() => undefined);
+
+    const req = requestWith({
+      'x-wallet-address':   secret,
+      'x-wallet-message':   nonce,
+      'x-wallet-signature': sign(nonce),
+    });
+    const res = mockResponse();
+    const next = jest.fn();
+
+    await middleware.use(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('Do not send secret keys') }),
+    );
+    expect(mockPrisma.authChallenge.delete).not.toHaveBeenCalled();
+    for (const call of warnSpy.mock.calls) {
+      expect(String(call[0])).not.toContain(secret.slice(0, 4));
+      expect(String(call[0])).not.toContain(secret.slice(-4));
+    }
+
+    warnSpy.mockRestore();
+  });
+
+  it('#818 — only accepts G-prefixed public keys', async () => {
+    const req = requestWith({
+      'x-wallet-address':   `X${address.slice(1)}`,
+      'x-wallet-message':   nonce,
+      'x-wallet-signature': sign(nonce),
+    });
+    const res = mockResponse();
+    const next = jest.fn();
+
+    await middleware.use(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(mockPrisma.authChallenge.delete).not.toHaveBeenCalled();
   });
 });

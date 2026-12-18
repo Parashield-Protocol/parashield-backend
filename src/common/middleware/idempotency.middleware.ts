@@ -1,7 +1,8 @@
-import { Injectable, NestMiddleware, Logger } from '@nestjs/common';
+import { Inject, Injectable, NestMiddleware, Logger } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
+import { buildProblemDetails } from '../errors/problem-details';
 
 // #438 — Idempotency keys prevent duplicate processing of the same request.
 // A client that retries a POST (e.g. after a network timeout) sends the same
@@ -43,15 +44,13 @@ return 0
  * Requests without the header pass through unchanged, so the middleware is
  * completely opt-in and does not affect existing clients.
  *
- * Register in main.ts after body parsers:
- *   const idempotency = new IdempotencyMiddleware(redisClient);
- *   app.use((req, res, next) => idempotency.use(req, res, next));
+ * Registered globally through AppModule middleware configuration after body parsers.
  */
 @Injectable()
 export class IdempotencyMiddleware implements NestMiddleware {
   private readonly logger = new Logger(IdempotencyMiddleware.name);
 
-  constructor(private readonly redis: Redis) {}
+  constructor(@Inject('REDIS_CLIENT') private readonly redis: Redis) {}
 
   use(req: Request, res: Response, next: NextFunction): void {
     const MUTATING_METHODS = ['POST', 'PUT', 'PATCH'];
@@ -67,12 +66,17 @@ export class IdempotencyMiddleware implements NestMiddleware {
     // Basic validation — reject keys that are too long or contain newlines
     // (could be used to construct arbitrary Redis keys).
     if (rawKey.length > IDEMPOTENCY_KEY_MAX_LENGTH || /[\r\n]/.test(rawKey)) {
-      res.status(400).json({
-        success: false,
-        errorCode: 'BAD_REQUEST',
-        error: 'Invalid Idempotency-Key header value',
-        statusCode: 400,
-      });
+      res.setHeader('Content-Type', 'application/problem+json');
+      res.status(400).json(
+        buildProblemDetails({
+          status: 400,
+          errorCode: 'BAD_REQUEST',
+          message: 'Invalid Idempotency-Key header value',
+          error: 'Invalid Idempotency-Key header value',
+          path: req.originalUrl || req.url,
+          correlationId: (req.headers['x-correlation-id'] || req.headers['x-request-id']) as string | undefined,
+        }),
+      );
       return;
     }
 
@@ -87,7 +91,7 @@ export class IdempotencyMiddleware implements NestMiddleware {
       next(err);
     };
 
-    this.handle(storeKey, rawKey, res, nextOnce).catch((err: unknown) => {
+    this.handle(storeKey, rawKey, req, res, nextOnce).catch((err: unknown) => {
       // Redis unavailable — fail open (process the request normally) so a
       // Redis outage doesn't take down the API. Log as a warning so ops can
       // detect the degradation.
@@ -105,7 +109,7 @@ export class IdempotencyMiddleware implements NestMiddleware {
    * the winner releases the lock without caching (non-2xx — we then retry
    * acquiring the lock and run the handler ourselves), or the wait times out.
    */
-  private async handle(storeKey: string, rawKey: string, res: Response, next: NextFunction): Promise<void> {
+  private async handle(storeKey: string, rawKey: string, req: Request, res: Response, next: NextFunction): Promise<void> {
     const lockKey = `${storeKey}:lock`;
     const lockToken = randomUUID();
     const deadline = Date.now() + IDEMPOTENCY_WAIT_TIMEOUT_MS;
@@ -126,36 +130,75 @@ export class IdempotencyMiddleware implements NestMiddleware {
         return;
       }
 
-      if (Date.now() >= deadline) {
-        this.logger.warn(`Timed out waiting for in-flight request with idempotency key=${rawKey}`);
-        res.status(409).json({
-          success: false,
-          errorCode: 'IDEMPOTENCY_CONFLICT',
-          error: 'A request with this Idempotency-Key is still being processed. Retry later.',
-          statusCode: 409,
-        });
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        this.sendConflictResponse(rawKey, req, res);
         return;
       }
 
-      await new Promise((resolve) => setTimeout(resolve, IDEMPOTENCY_POLL_INTERVAL_MS));
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(IDEMPOTENCY_POLL_INTERVAL_MS, remainingMs)),
+      );
+
+      if (Date.now() >= deadline) {
+        if (await this.replayCached(storeKey, rawKey, res)) return;
+        this.sendConflictResponse(rawKey, req, res);
+        return;
+      }
     }
+  }
+
+  private sendConflictResponse(rawKey: string, req: Request, res: Response): void {
+    this.logger.warn(`Timed out waiting for in-flight request with idempotency key=${rawKey}`);
+    res.setHeader('Content-Type', 'application/problem+json');
+    res.status(409).json(
+      buildProblemDetails({
+        status: 409,
+        errorCode: 'IDEMPOTENCY_CONFLICT',
+        message: 'A request with this Idempotency-Key is still being processed. Retry later.',
+        error: 'A request with this Idempotency-Key is still being processed. Retry later.',
+        path: req.originalUrl || req.url,
+        correlationId: (req.headers['x-correlation-id'] || req.headers['x-request-id']) as string | undefined,
+      }),
+    );
   }
 
   /** Send the cached response for `storeKey` if present. Returns true if replayed. */
   private async replayCached(storeKey: string, rawKey: string, res: Response): Promise<boolean> {
     const cached = await this.redis.get(storeKey);
     if (!cached) return false;
-    try {
-      const { status, body } = JSON.parse(cached) as { status: number; body: unknown };
-      this.logger.debug(`Replaying idempotent response for key=${rawKey}`);
-      res.setHeader('X-Idempotent-Replayed', 'true');
-      res.status(status).json(body);
-      return true;
-    } catch {
-      // Corrupted cache entry — fall through to normal processing.
-      this.logger.warn(`Failed to parse cached idempotency entry for key=${rawKey}`);
+
+    const entry = this.parseCachedEntry(cached);
+    if (!entry) {
+      // #736 — corrupted cache entry: treat as a cache miss and delete it so
+      // the next request can run the handler and store a fresh response.
+      this.logger.warn(`Discarding corrupted cached idempotency entry for key=${rawKey}`);
+      await this.redis.del(storeKey).catch((err: unknown) =>
+        this.logger.warn(
+          `Failed to delete corrupted idempotency entry for key=${rawKey}: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
       return false;
     }
+
+    this.logger.debug(`Replaying idempotent response for key=${rawKey}`);
+    res.setHeader('X-Idempotent-Replayed', 'true');
+    res.status(entry.status).json(entry.body);
+    return true;
+  }
+
+  /** Parse and shape-check a cached entry. Returns null for invalid JSON or an unexpected shape. */
+  private parseCachedEntry(cached: string): { status: number; body: unknown } | null {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(cached);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== 'object' || parsed === null || !('body' in parsed)) return null;
+    const { status, body } = parsed as { status: unknown; body: unknown };
+    if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return null;
+    return { status, body };
   }
 
   private runWithLock(
@@ -212,4 +255,20 @@ export class IdempotencyMiddleware implements NestMiddleware {
       );
     }
   }
+}
+function sanitizeConnectionError(error: unknown): string {
+  const rawMessage =
+    error instanceof Error ? error.message : String(error ?? '');
+
+  return (
+    rawMessage
+      // Redact credentials in connection URIs: scheme://user:pass@host -> scheme://[REDACTED]@host
+      .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@\s/]+):([^@\s/]+)@/g, '$1[REDACTED]@')
+      // Redact user:pass@ fragments without a scheme
+      .replace(/(^|[\s'"])([^:@\s/]+):([^@\s/]+)@/g, '$1[REDACTED]@')
+      // Redact PostgreSQL `for user "<name>"` / `for user '<name>'`
+      .replace(/\b(for\s+user\s+)(["'])([^"']+)\2/gi, '$1$2[REDACTED]$2')
+      // Redact `user="<name>"` or `user=<name>` key-value forms
+      .replace(/\b(user=)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[REDACTED]')
+  );
 }

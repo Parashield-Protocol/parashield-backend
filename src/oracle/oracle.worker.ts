@@ -1,4 +1,4 @@
-import { Injectable, Inject, Logger } from '@nestjs/common';
+import { Injectable, Inject, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { nativeToScVal } from '@stellar/stellar-sdk';
@@ -8,6 +8,7 @@ import { StellarService } from '../stellar/stellar.service';
 import { PolicyStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { recordWorkerHeartbeat } from '../common/worker-heartbeat';
+import { DistributedLockService } from '../redis/distributed-lock.service';
 
 // #307 — narrows an arbitrary fetchWithRetry<T> result for the success-path
 // log line without an `any` cast. Duck-typed rather than tied to a single
@@ -62,17 +63,39 @@ export class OracleWorker {
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : this.defaultMinConfidence;
   }
 
+  private readonly lockService: DistributedLockService;
+
   constructor(
     private readonly oracleService: OracleService,
     private readonly config: ConfigService,
     private readonly stellar: StellarService,
     private readonly prisma: PrismaService,
     @Inject('REDIS_CLIENT') private readonly redis: Redis,
-  ) {}
+    @Optional() lockService?: DistributedLockService,
+  ) {
+    this.lockService = lockService ?? new DistributedLockService(this.redis);
+  }
 
   @Cron(CronExpression.EVERY_HOUR)
   async pollAndSubmit(): Promise<void> {
+    const ttlMs = parseInt(
+      this.config?.get<string>('ORACLE_WORKER_LOCK_TTL_MS') ?? '900000',
+      10,
+    );
+
+    await this.lockService.runWithLock(
+      'lock:job:oracle-worker',
+      ttlMs,
+      async () => {
+        await this.executePollAndSubmit();
+      },
+      { enableHeartbeat: true },
+    );
+  }
+
+  private async executePollAndSubmit(): Promise<void> {
     this.logger.log('Oracle poll cycle started');
+
 
     const now   = new Date();
     const year  = now.getUTCFullYear();
@@ -95,7 +118,7 @@ export class OracleWorker {
     let uniqueKeys = activePolicies.map((p) => p.oracleKey);
     if (uniqueKeys.length === 0) {
       this.logger.log('No active policies found. Using Kisumu rainfall coordinates as fallback.');
-      uniqueKeys = [`rainfall:-0.0917,34.7679:${year}-${formattedMonth}`];
+      uniqueKeys = [`rainfall:${process.env.ORACLE_FALLBACK_LAT ?? '-0.0917'},${process.env.ORACLE_FALLBACK_LNG ?? '34.7679'}:${year}-${formattedMonth}`];
     }
 
     await this.processKeysWithConcurrency(uniqueKeys, this.concurrency);
@@ -112,21 +135,33 @@ export class OracleWorker {
 
   /**
    * Runs processKey over `keys` with at most `limit` in flight at once,
-   * instead of one key at a time (#335).
+   * instead of one key at a time (#335). Each key is processed independently —
+   * a failure in one key does not prevent others from completing (#739).
    */
   private async processKeysWithConcurrency(keys: string[], limit: number): Promise<void> {
     let next = 0;
     const workers = Array.from({ length: Math.min(limit, keys.length) }, async () => {
       while (next < keys.length) {
         const key = keys[next++];
-        await this.processKey(key);
+        try {
+          await this.processKey(key);
+        } catch (err) {
+          // #739 — track individual key failures without aborting the batch.
+          // Each key is independent; one failure must not prevent others from
+          // being processed or cause the entire batch to be retried.
+          this.logger.error(`Failed to process oracle key ${key} (batch continues)`, err);
+        }
       }
     });
     await Promise.all(workers);
   }
 
+  private redactKeyCoordinates(key: string): string {
+    return key.replace(/^([a-z]+:)-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?(:|$)/i, '$1[redacted]$2');
+  }
+
   private async processKey(key: string): Promise<void> {
-    this.logger.log(`Processing oracle key: ${key}`);
+    this.logger.debug(`Processing oracle key: ${this.redactKeyCoordinates(key)}`);
     try {
       let reading: OracleReading | null = null;
 
@@ -251,29 +286,41 @@ export class OracleWorker {
   }
 
   private async fetchWithRetry<T>(fetchFn: () => Promise<T>): Promise<T | null> {
-    try {
-      const reading = await fetchFn();
-      if (isLoggableReading(reading)) {
-        this.logger.log(
-          `Primary fetch succeeded: key=${reading.key} value=${reading.value} confidence=${reading.confidence}`,
-        );
-      }
-      return reading;
-    } catch (err) {
-      this.logger.warn(`Primary fetch failed — retrying once in ${this.retryDelayMs / 1000}s`, err);
-      await this.sleep(this.retryDelayMs);
+    const MAX_RETRIES = 3;
+    const INITIAL_DELAY_MS = 5_000;
+    let lastError: Error | unknown;
 
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
         const reading = await fetchFn();
         if (isLoggableReading(reading)) {
-          this.logger.log(`Retry succeeded: key=${reading.key} value=${reading.value}`);
+          if (attempt === 0) {
+            this.logger.log(
+              `Primary fetch succeeded: key=${reading.key} value=${reading.value} confidence=${reading.confidence}`,
+            );
+          } else {
+            this.logger.log(
+              `Fetch succeeded on attempt ${attempt + 1}: key=${reading.key} value=${reading.value} confidence=${reading.confidence}`,
+            );
+          }
         }
         return reading;
-      } catch (retryErr) {
-        this.logger.error('Both fetch attempts failed', retryErr);
-        return null;
+      } catch (err) {
+        lastError = err;
+        if (attempt < MAX_RETRIES) {
+          // Exponential backoff: 5s, 10s, 20s
+          const delayMs = INITIAL_DELAY_MS * Math.pow(2, attempt);
+          this.logger.warn(
+            `Fetch attempt ${attempt + 1} failed — retrying in ${delayMs / 1000}s (attempt ${attempt + 2}/${MAX_RETRIES + 1})`,
+            err,
+          );
+          await this.sleep(delayMs);
+        }
       }
     }
+
+    this.logger.error(`All ${MAX_RETRIES + 1} fetch attempts failed`, lastError);
+    return null;
   }
 
   private sleep(ms: number): Promise<void> {

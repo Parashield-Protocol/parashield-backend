@@ -1,4 +1,6 @@
-import { Body, Controller, ForbiddenException, Get, Param, Post, Query, Req, UseGuards, UseInterceptors, UnauthorizedException, NotFoundException } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, ParseUUIDPipe, Post, Query, Req, UploadedFiles, UseGuards, UseInterceptors, UnauthorizedException, NotFoundException } from '@nestjs/common';
+import { FilesInterceptor } from '@nestjs/platform-express';
+import { CacheControlInterceptor } from '../common/interceptors/cache-control.interceptor';
 import { Throttle } from '@nestjs/throttler';
 import { StreamingInterceptor } from '../common/interceptors/streaming.interceptor';
 import {
@@ -9,7 +11,9 @@ import {
   ApiParam,
   ApiQuery,
   ApiExtraModels,
+  ApiBody,
   getSchemaPath,
+  ApiConsumes,
 } from '@nestjs/swagger';
 import { ApiErrorResponse } from '../common/swagger/api-error-responses';
 import { ClaimsService } from './claims.service';
@@ -18,9 +22,12 @@ import { ResponseDto, PaginatedResponseDto } from '../common/dto/response.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { OperatorAuthGuard } from '../auth/operator-auth.guard';
 import { AuthenticatedRequest } from '../auth/authenticated-request';
+import { ErrorCode } from '../common/errors/error-codes';
+import { MAX_EVIDENCE_FILE_SIZE, MAX_EVIDENCE_FILES } from './evidence-validation';
 
 @ApiTags('claims')
 @Controller('claims')
+@UseInterceptors(CacheControlInterceptor)
 @ApiExtraModels(ResponseDto, PaginatedResponseDto)
 export class ClaimsController {
   constructor(private readonly claims: ClaimsService) {}
@@ -33,7 +40,7 @@ export class ClaimsController {
   // (60 req/60s) configured in app.module.ts, to slow down abuse of claim payouts.
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @ApiOperation({ summary: 'Submit a manual claim for a policy' })
-  @ApiResponse({ status: 201, description: 'Claim submitted successfully', schema: { allOf: [ { $ref: getSchemaPath(ResponseDto) }, { properties: { data: { type: 'object', properties: { claimId: { type: 'string' } } } } }, ], }, })
+  @ApiResponse({ status: 201, description: 'Claim submitted successfully', schema: { allOf: [ { $ref: getSchemaPath(ResponseDto) }, { properties: { data: { type: 'object', properties: { claimId: { type: 'string' }, claim: { type: 'object', description: 'Initial claim details' } } } } }, ], }, })
   @ApiErrorResponse(403, 'Claimant field does not match the authenticated wallet address.', undefined, 'Claimant does not match authenticated wallet')
   @ApiErrorResponse(409, 'An active claim already exists for this policy.', undefined, 'An active claim already exists for this policy')
   @ApiErrorResponse(429, 'Rate limit exceeded — claim submission allows 5 req / 60 s.', undefined, 'Too many requests. Please try again later.')
@@ -43,10 +50,45 @@ export class ClaimsController {
       throw new UnauthorizedException('Not authenticated');
     }
     if (dto.claimant && dto.claimant !== authedWallet) {
-      throw new ForbiddenException('Claimant does not match authenticated wallet');
+      throw new ForbiddenException({ message: 'Claimant does not match authenticated wallet', errorCode: ErrorCode.CLAIM_CLAIMANT_MISMATCH });
     }
     const claimId = await this.claims.submitClaim(authedWallet, dto.policyId);
-    return { success: true, data: { claimId } };
+    const claim = await this.claims.getClaim(claimId);
+    return { success: true, data: { claimId, claim } };
+  }
+
+  /** POST /api/v1/claims/:id/evidence — attach evidence files to a claim */
+  @Post(':id/evidence')
+  @UseGuards(JwtAuthGuard)
+  @UseInterceptors(FilesInterceptor('files', MAX_EVIDENCE_FILES, {
+    limits: { fileSize: MAX_EVIDENCE_FILE_SIZE },
+  }))
+  @ApiBearerAuth()
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['files'],
+      properties: {
+        files: { type: 'array', items: { type: 'string', format: 'binary' } },
+      },
+    },
+  })
+  @ApiOperation({ summary: 'Upload evidence files for a claim' })
+  @ApiParam({ name: 'id', description: 'Claim UUID' })
+  @ApiResponse({ status: 201, description: 'Evidence files uploaded' })
+  @ApiErrorResponse(400, 'At least one valid evidence file is required. Accepted types: PNG, JPEG, WebP, PDF; maximum 10 files, 10 MB each.', undefined, 'At least one evidence file is required')
+  async uploadEvidence(
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFiles() files: Array<{ originalname: string; mimetype: string; buffer: Buffer }>,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const authedWallet = req.user?.walletAddress || req.wallet;
+    if (!authedWallet) {
+      throw new UnauthorizedException('Not authenticated');
+    }
+    const uploaded = await this.claims.uploadEvidence(id, authedWallet, files || []);
+    return { success: true, data: { files: uploaded } };
   }
 
   /** GET /api/v1/claims?wallet=... — get claim history for the authenticated wallet */
@@ -55,36 +97,51 @@ export class ClaimsController {
   @UseInterceptors(StreamingInterceptor)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get claim history for a wallet address (query param)' })
-  @ApiQuery({ name: 'wallet', required: true, description: 'Stellar wallet address' })
+  @ApiQuery({ name: 'wallet', required: false, description: 'Optional Stellar wallet address; defaults to the wallet in the JWT identity' })
   @ApiQuery({ name: 'page', required: false, description: 'Page number (default 1)', example: 1 })
   @ApiQuery({ name: 'limit', required: false, description: 'Items per page, max 100 (default 20)', example: 20 })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    description: 'Cursor pointing to the ID of the last item from the previous page for keyset pagination (#749)',
+    example: 'd290f1ee-6c54-4b01-90e6-d701748f0851',
+  })
   @ApiQuery({
     name: 'stream',
     required: false,
     description: "Set to 'true' to receive the data array as NDJSON (one item per line). Alternatively send Accept: application/x-ndjson. Pagination metadata available in X-Total-Count, X-Page, X-Limit headers.",
     example: 'true',
   })
-  @ApiResponse({ status: 200, description: 'Returns paginated claim history — { success, data, total, page, limit }', schema: { $ref: getSchemaPath(PaginatedResponseDto) } })
+  @ApiResponse({ status: 200, description: 'Returns paginated claim history — { success, data, total, page, limit, nextCursor, hasMore }', schema: { $ref: getSchemaPath(PaginatedResponseDto) } })
   @ApiErrorResponse(403, 'Wallet query parameter does not match the authenticated wallet.', undefined, 'Wallet address does not match authenticated user')
   async getClaimsByWalletQuery(
     @Query('wallet') wallet: string,
-    @Query('page') page: string,
-    @Query('limit') limit: string,
     @Req() req: AuthenticatedRequest,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('cursor') cursor?: string,
   ) {
-    const authedWallet = req.user?.walletAddress || req.wallet;
+
+    const authedWallet = req?.user?.walletAddress || req?.wallet;
     if (!authedWallet) {
       throw new UnauthorizedException('Not authenticated');
     }
     const targetWallet = wallet || authedWallet;
     if (targetWallet !== authedWallet) {
-      throw new ForbiddenException('Wallet address does not match authenticated user');
+      throw new ForbiddenException({ message: 'Wallet address does not match authenticated user', errorCode: ErrorCode.CLAIM_WALLET_MISMATCH });
     }
-    const result = await this.claims.getClaimsByWallet(
-      targetWallet,
-      page ? parseInt(page, 10) || 1 : 1,
-      limit ? parseInt(limit, 10) || 20 : 20,
-    );
+    const parsePositiveInt = (value: string | undefined, fallback: number, name: string): number => {
+      if (value === undefined) return fallback;
+      if (!/^[1-9]\d*$/.test(value)) throw new BadRequestException(`${name} must be a positive integer`);
+      return Number(value);
+    };
+    const parsedPage = parsePositiveInt(page, 1, 'page');
+    const parsedLimit = parsePositiveInt(limit, 20, 'limit');
+
+    const result = cursor !== undefined
+      ? await this.claims.getClaimsByWallet(targetWallet, parsedPage, parsedLimit, cursor)
+      : await this.claims.getClaimsByWallet(targetWallet, parsedPage, parsedLimit);
+
     return { success: true, ...result };
   }
 
@@ -95,10 +152,27 @@ export class ClaimsController {
   @ApiOperation({ summary: 'Trigger automatic claim evaluation for a policy (operator only)' })
   @ApiParam({ name: 'policyId', description: 'Policy UUID to evaluate' })
   @ApiResponse({ status: 201, description: 'Claim evaluation triggered', schema: { allOf: [ { $ref: getSchemaPath(ResponseDto) }, { properties: { data: { type: 'object', properties: { result: { type: 'string' } } } } } ] } })
+  @ApiErrorResponse(400, 'policyId is not a valid UUID.', undefined, 'Validation failed (uuid is expected)')
   @ApiErrorResponse(401, 'Operator API key (x-api-key) or admin bearer token required.', undefined, 'Missing or invalid operator API key')
-  async autoProcess(@Param('policyId') policyId: string) {
+  async autoProcess(@Param('policyId', ParseUUIDPipe) policyId: string) {
     const result = await this.claims.autoProcess(policyId);
     return { success: true, data: { result } };
+  }
+
+  /** GET /api/v1/claims/policy/:policyId/state — get derived policy state (#714) */
+  @Get('policy/:policyId/state')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Get cached derived policy state for claim evaluation' })
+  @ApiParam({ name: 'policyId', description: 'Policy UUID' })
+  @ApiResponse({ status: 200, description: 'Returns cached derived policy state', schema: { $ref: getSchemaPath(ResponseDto) } })
+  @ApiErrorResponse(404, 'No policy found for the given ID.', undefined, 'Policy not found')
+  async getPolicyDerivedState(@Param('policyId', ParseUUIDPipe) policyId: string) {
+    const state = await this.claims.getDerivedPolicyState(policyId);
+    if (!state) {
+      throw new NotFoundException({ message: 'Policy not found', errorCode: ErrorCode.CLAIM_POLICY_NOT_FOUND });
+    }
+    return { success: true, data: state };
   }
 
   /** GET /api/v1/claims/:id — get claim status by ID (owner only) */
@@ -110,27 +184,30 @@ export class ClaimsController {
   @ApiResponse({ status: 200, description: 'Returns claim details', schema: { $ref: getSchemaPath(ResponseDto) } })
   @ApiErrorResponse(403, 'Claim belongs to a different wallet.', undefined, 'Claim belongs to a different wallet')
   @ApiErrorResponse(404, 'No claim found for the given ID.', undefined, 'Claim not found')
-  async getClaim(@Param('id') id: string, @Req() req: AuthenticatedRequest) {
-    const claim = await this.claims.getClaim(id);
-    if (!claim) {
-      throw new NotFoundException('Claim not found');
-    }
+  async getClaim(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
     const authedWallet = req.user?.walletAddress || req.wallet;
-    if (claim.claimant !== authedWallet) {
-      throw new ForbiddenException('Claim belongs to a different wallet');
+    const claim = await this.claims.getClaim(id, authedWallet);
+    if (!claim) {
+      throw new NotFoundException({ message: 'Claim not found', errorCode: ErrorCode.CLAIM_NOT_FOUND });
     }
     return { success: true, data: claim };
   }
 
-  /** GET /api/v1/claims/history/:wallet — get all claims for a wallet address */
+  /** GET /api/v1/claims/history/:wallet — deprecated alias of GET /api/v1/claims?wallet=... (#579) */
   @Get('history/:wallet')
   @UseGuards(JwtAuthGuard)
   @UseInterceptors(StreamingInterceptor)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Get all claims for a wallet address' })
+  @ApiOperation({ summary: 'Get all claims for a wallet address', deprecated: true, description: 'Deprecated — use GET /claims?wallet=... instead.' })
   @ApiParam({ name: 'wallet', description: 'Stellar wallet address' })
   @ApiQuery({ name: 'page', required: false, description: 'Page number (default 1)', example: 1 })
   @ApiQuery({ name: 'limit', required: false, description: 'Items per page, max 100 (default 20)', example: 20 })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    description: 'Cursor pointing to the ID of the last item from the previous page for keyset pagination (#749)',
+    example: 'd290f1ee-6c54-4b01-90e6-d701748f0851',
+  })
   @ApiQuery({
     name: 'stream',
     required: false,
@@ -139,28 +216,34 @@ export class ClaimsController {
   })
   @ApiResponse({
     status: 200,
-    description: 'Returns paginated claim history — { success, data, total, page, limit }',
+    description: 'Returns paginated claim history — { success, data, total, page, limit, nextCursor, hasMore }',
     schema: { $ref: getSchemaPath(PaginatedResponseDto) },
   })
   async getClaimHistory(
     @Param('wallet') wallet: string,
-    @Query('page') page: string,
-    @Query('limit') limit: string,
     @Req() req: AuthenticatedRequest,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('cursor') cursor?: string,
   ) {
-    const authedWallet = req.user?.walletAddress || req.wallet;
+
+    const authedWallet = req?.user?.walletAddress || req?.wallet;
     if (!authedWallet) {
       throw new UnauthorizedException('Not authenticated');
     }
     const targetWallet = wallet || authedWallet;
     if (targetWallet !== authedWallet) {
-      throw new ForbiddenException('Cannot read claims for another wallet');
+      throw new ForbiddenException({ message: 'Cannot read claims for another wallet', errorCode: ErrorCode.CLAIM_WALLET_MISMATCH });
     }
-    const result = await this.claims.getClaimsByWallet(
+    const parsedPage = page ? parseInt(page, 10) || 1 : 1;
+    const parsedLimit = limit ? parseInt(limit, 10) || 20 : 20;
+
+    return this.getClaimsByWalletQuery(
       targetWallet,
-      page ? parseInt(page, 10) || 1 : 1,
-      limit ? parseInt(limit, 10) || 20 : 20,
+      req,
+      String(parsedPage),
+      String(parsedLimit),
+      cursor,
     );
-    return { success: true, ...result };
   }
 }

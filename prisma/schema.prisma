@@ -14,19 +14,35 @@ model Policy {
   policyholder  String
   coverageXlm   Decimal   @db.Decimal(20, 7)
   premiumPaid   Decimal   @db.Decimal(20, 7)
+  // Immutable snapshot of the product's premium template at purchase time.
+  premiumRate   Int       @default(0)
+  premiumRateVersion Int  @default(1)
+  // #1052 — trigger rules snapshotted at purchase so later product edits can't change outcomes for existing policies.
+  triggerThreshold  Decimal? @db.Decimal(20, 7)
+  triggerComparison String?
   oracleKey     String
   startTime     DateTime
   endTime       DateTime
   status        PolicyStatus @default(ACTIVE)
+  // Optimistic-lock counter, bumped on every status write. Claim flows guard
+  // their writes on the version they read, so a policy that was reverted and
+  // re-gated in between (same status, different lifecycle) is detected.
+  version       Int       @default(0)
   txHash        String?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
   claims        Claim[]
 
-  @@unique([policyholder, productId, oracleKey])
+  // #1083 — (policyholder, productId, oracleKey) is only unique while the policy is
+  // live (ACTIVE/PROCESSING); a terminal policy must not block a repurchase of the
+  // same product+oracleKey. Prisma's @@unique can't express the WHERE clause this
+  // needs, so — like Claim.policyId above — it's a partial unique index added via
+  // raw migration 20261218000000_policy_active_unique_partial instead.
   @@unique([txHash])
   @@index([policyholder])
   @@index([status])
+  // #731 — GIN index on to_tsvector for full-text search is managed via migration
+  // 20261018000001_add_policy_search_gin_index to leverage PostgreSQL full-text search.
 }
 
 model Product {
@@ -39,6 +55,7 @@ model Product {
   coverageMin  Decimal       @db.Decimal(20, 7)
   coverageMax  Decimal       @db.Decimal(20, 7)
   premiumRate  Int
+  premiumRateVersion Int       @default(1)
   maxDuration  Int
   status       ProductStatus @default(ACTIVE)
   policies     Policy[]
@@ -60,11 +77,28 @@ model Claim {
   submittedAt    DateTime   @default(now())
   processedAt    DateTime?
   createdAt      DateTime   @default(now())
+  evidence       ClaimEvidence[]
 
   @@unique([txHash])
   @@index([policyId])
   @@index([claimant])
   @@index([status])
+  // #668 — Composite index for claims search queries that filter by claimant
+  // and sort by submittedAt (the most common query pattern).
+  @@index([claimant, submittedAt(sort: Desc)])
+}
+
+model ClaimEvidence {
+  id        String   @id @default(uuid())
+  claimId   String
+  claim     Claim    @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  filename  String
+  mimeType  String
+  size      Int
+  content   Bytes
+  createdAt DateTime @default(now())
+
+  @@index([claimId])
 }
 
 model OracleReading {
@@ -132,12 +166,15 @@ model AuditLog {
   id         String   @id @default(uuid())
   entityType String
   entityId   String
-  fromStatus String
-  toStatus   String
+  fromStatus String?
+  toStatus   String?
   reason     String?
+  // #1042 — structured actor (wallet address or 'system') so audit rows can be filtered by who acted.
+  actor      String?
   occurredAt DateTime @default(now())
 
   @@index([entityType, entityId])
+  @@index([actor])
   @@index([occurredAt])
 }
 

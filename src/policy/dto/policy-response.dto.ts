@@ -28,6 +28,9 @@ export class ProductResponseDto {
   @ApiProperty({ description: 'Premium rate in basis points (500 = 5%)' })
   premiumRate: number;
 
+  @ApiProperty({ description: 'Version of the premium-rate template' })
+  premiumRateVersion: number;
+
   @ApiProperty({ description: 'Maximum policy duration in days' })
   maxDuration: number;
 
@@ -48,8 +51,8 @@ export class PolicyResponseDto {
   @ApiProperty({ description: 'Coverage amount in XLM (7-decimal fixed point)' })
   coverageXlm: string;
 
-  @ApiProperty({ description: 'Premium paid in XLM (7-decimal fixed point)' })
-  premiumPaid: string;
+  @ApiProperty({ description: 'Premium paid in XLM (7-decimal fixed point)', nullable: true })
+  premiumPaid: string | null;
 
   @ApiProperty({ description: 'Oracle data key used for trigger evaluation' })
   oracleKey: string;
@@ -65,6 +68,9 @@ export class PolicyResponseDto {
 
   @ApiProperty({ description: 'Stellar transaction hash for policy creation', nullable: true })
   txHash: string | null;
+
+  @ApiProperty({ description: 'Total number of claims submitted for this policy', example: 0 })
+  claimsCount: number;
 }
 
 export class CancellationResponseDto extends PolicyResponseDto {
