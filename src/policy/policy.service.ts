@@ -61,6 +61,13 @@ export interface CancellationResult extends PolicySummary {
 // Products change infrequently and the list is read on every
 // unauthenticated GET /products request; caching avoids a DB round-trip
 // on every hit while staying simple (no Redis dependency for this).
+//
+// #986 — createProduct/updateProduct/deactivateProduct clear this cache,
+// but a product inserted or changed via a seed script or direct DB access
+// (bypassing those methods) is not seen until this TTL elapses. That is an
+// accepted limitation of the current (admin-API-only) invalidation: any
+// instance can serve a catalog up to PRODUCT_CACHE_TTL_MS stale after such
+// an out-of-band write.
 const PRODUCT_CACHE_TTL_MS = 30_000;
 interface ProductCacheEntry {
   data: ProductSummary[];
@@ -830,7 +837,7 @@ export class PolicyService {
    */
   async searchPolicies(
     query: string,
-    walletAddress?: string,
+    walletAddress: string,
     page: number = 1,
     limit: number = 20,
   ): Promise<{ data: PolicySummary[]; total: number; page: number; limit: number }> {
@@ -839,14 +846,15 @@ export class PolicyService {
     const sanitizedQuery = (query || '').trim();
 
     if (!sanitizedQuery) {
-      return walletAddress
-        ? this.getUserPolicies(walletAddress, page, clampedLimit)
-        : { data: [], total: 0, page, limit: clampedLimit };
+      return this.getUserPolicies(walletAddress, page, clampedLimit);
     }
 
     const start = Date.now();
     try {
-      const walletClause = walletAddress ? Prisma.sql`AND p."policyholder" = ${walletAddress}` : Prisma.empty;
+      // #987 — walletAddress is now required (always the JWT-authenticated
+      // wallet), so this search can never fall through to an unscoped,
+      // cross-tenant query.
+      const walletClause = Prisma.sql`AND p."policyholder" = ${walletAddress}`;
 
       const rows = await this.prisma.$queryRaw<Array<any>>`
         SELECT p.*,
@@ -887,7 +895,7 @@ export class PolicyService {
     } catch (err) {
       this.logger.warn(`Full-text search fallback triggered: ${(err as Error).message}`);
       const where: Prisma.PolicyWhereInput = {
-        ...(walletAddress ? { policyholder: walletAddress } : {}),
+        policyholder: walletAddress,
         OR: [
           { oracleKey: { contains: sanitizedQuery, mode: 'insensitive' } },
           { policyholder: { contains: sanitizedQuery, mode: 'insensitive' } },
