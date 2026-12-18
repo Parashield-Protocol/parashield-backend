@@ -126,12 +126,17 @@ export class StellarService {
     const prev = this.accountLocks.get(publicKey) ?? Promise.resolve();
     let release: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    this.accountLocks.set(publicKey, prev.then(() => gate));
+    const tail = prev.then(() => gate);
+    this.accountLocks.set(publicKey, tail);
     await prev;
     try {
       return await fn();
     } finally {
       release!();
+      // #1001 — drop the entry once idle so the map does not grow per account.
+      if (this.accountLocks.get(publicKey) === tail) {
+        this.accountLocks.delete(publicKey);
+      }
     }
   }
 
