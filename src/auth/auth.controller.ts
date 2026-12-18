@@ -114,7 +114,8 @@ export class AuthController {
     try {
       if (typeof this.redis.getdel === 'function') {
         const val = await this.redis.getdel(key);
-        if (val !== undefined && val !== null) return val;
+        // #1002 — only a non-empty string counts as a consumed nonce.
+        if (typeof val === 'string' && val.length > 0) return val;
       }
     } catch {
       // Fallback to Lua script if GETDEL is not supported on older Redis versions
@@ -129,7 +130,7 @@ export class AuthController {
     `;
     try {
       const res = await this.redis.eval(lua, 1, key);
-      return (res as string | null) ?? null;
+      return typeof res === 'string' && res.length > 0 ? res : null;
     } catch {
       return null;
     }
