@@ -490,6 +490,7 @@ export class StellarService {
     tx: Transaction,
     authenticatedWallet?: string,
     correlationId?: string,
+    signerKeypair?: Keypair,
   ): Promise<StellarRpc.Api.SendTransactionResponse> {
     // If authenticatedWallet is provided, validate source account BEFORE any RPC calls or signing
     if (authenticatedWallet) {
@@ -508,7 +509,8 @@ export class StellarService {
     }
 
     const assembledTx = StellarRpc.assembleTransaction(tx, simResult).build();
-    assembledTx.sign(this.keeperKeypair);
+    // #999 — sign with the intended signer when supplied; keeper is the default.
+    assembledTx.sign(signerKeypair ?? this.keeperKeypair);
 
     // #528 — TRY_AGAIN_LATER means the RPC node's queue rejected the
     // submission outright (never broadcast), so the same signed transaction
