@@ -148,7 +148,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     if (
       err instanceof Prisma.PrismaClientKnownRequestError ||
       name === 'PrismaClientKnownRequestError' ||
-      (typeof errorObj.code === 'string' && /^P\d{4}$/.test(errorObj.code))
+      // #997 — only duck-type a P-code when the error is a Prisma client class,
+      // so unrelated domain errors using P#### codes are not mapped as DB errors.
+      (name.startsWith('PrismaClient') &&
+        typeof errorObj.code === 'string' &&
+        /^P\d{4}$/.test(errorObj.code))
     ) {
       return {
         className: 'PrismaClientKnownRequestError',
