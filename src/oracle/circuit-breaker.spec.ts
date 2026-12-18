@@ -157,6 +157,31 @@ describe('CircuitBreaker state transitions (#842)', () => {
     expect(breaker.getState()).toBe('CLOSED');
   });
 
+  it('#993 — releases the probe slot if the probe never settles, instead of blocking forever', async () => {
+    const PROBE_TIMEOUT_MS = 5_000;
+    const probeBreaker = new CircuitBreaker(NAME, THRESHOLD, RESET_MS, PROBE_TIMEOUT_MS);
+
+    for (let i = 0; i < THRESHOLD; i++) {
+      await expectFailure(probeBreaker);
+    }
+    jest.advanceTimersByTime(RESET_MS);
+    expect(probeBreaker.getState()).toBe('HALF_OPEN');
+
+    const hungProbe = probeBreaker.execute(() => new Promise(() => {}));
+    const hungProbeResult = hungProbe.catch((err: unknown) => err);
+
+    await jest.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+
+    await expect(hungProbeResult).resolves.toBeInstanceOf(Error);
+    expect(probeBreaker.getState()).toBe('OPEN');
+
+    // The probe slot was released, so the next request is allowed through
+    // (after the breaker opens and resets again) rather than being wedged.
+    jest.advanceTimersByTime(RESET_MS);
+    expect(probeBreaker.getState()).toBe('HALF_OPEN');
+    await expect(probeBreaker.execute(succeedingCall())).resolves.toBe('ok');
+  });
+
   it('releases the probe slot after a 4xx probe so the next request is allowed (#825)', async () => {
     for (let i = 0; i < THRESHOLD; i++) {
       await expectFailure(breaker);
