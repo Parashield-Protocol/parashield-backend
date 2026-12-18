@@ -60,7 +60,11 @@ export class UserThrottlerGuard extends ThrottlerGuard {
       }
     }
 
-    return super.getTracker(req);
+    // Do not trust proxy-derived `req.ip` for the anonymous fallback unless the
+    // application explicitly normalizes it. The socket address is the last
+    // hop seen by the process and cannot be supplied through X-Forwarded-For.
+    const socketAddress = req.socket?.remoteAddress ?? req.connection?.remoteAddress;
+    return socketAddress ? `ip:${socketAddress}` : super.getTracker(req);
   }
 
   /**
