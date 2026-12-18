@@ -173,10 +173,13 @@ export class AuthController {
 
     // Generate a secure, cryptographically random nonce (32 bytes = 64 hex characters)
     const nonce = crypto.randomBytes(32).toString('hex');
-    const ttlSeconds = parseInt(
+    const parsedTtl = parseInt(
       this.configService?.get<string>('AUTH_NONCE_TTL_SECONDS') ?? `${DEFAULT_NONCE_TTL_SECONDS}`,
       10,
     );
+    // #1003 — a non-numeric or non-positive value must not reach Redis EX.
+    const ttlSeconds =
+      Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : DEFAULT_NONCE_TTL_SECONDS;
 
     // SET NX so a concurrent challenge request cannot clobber a live nonce
     const result = await this.redis.set(key, nonce, 'EX', ttlSeconds, 'NX');
