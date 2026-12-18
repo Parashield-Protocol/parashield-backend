@@ -32,6 +32,15 @@ export interface WebhookDeliveryResult {
   error?: string;
 }
 
+export interface WebhookDeadLetter {
+  id: string;
+  registrationId: string;
+  url: string;
+  payload: unknown;
+  error: string;
+  failedAt: Date;
+}
+
 // #437 — Retry configuration for failed webhook deliveries.
 // Up to MAX_RETRY_ATTEMPTS additional attempts after the initial failure,
 // with exponential backoff starting at RETRY_BASE_DELAY_MS and doubling
@@ -55,12 +64,15 @@ const MAX_WEBHOOK_PAYLOAD_BYTES = 1_048_576;
 // their callers (so webhook delivery never delays the request), so nothing
 // else would otherwise keep them alive past SIGTERM.
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 10_000;
+const DEFAULT_DEAD_LETTER_MAX_SIZE = 1_000;
 
 @Injectable()
 export class WebhooksService implements OnApplicationShutdown {
   private readonly logger = new Logger(WebhooksService.name);
   private readonly encryptionKey: Buffer | null;
   private readonly inFlightDeliveries = new Set<Promise<unknown>>();
+  private readonly deadLetterQueue: WebhookDeadLetter[] = [];
+  private readonly deadLetterMaxSize: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -81,6 +93,27 @@ export class WebhooksService implements OnApplicationShutdown {
       );
       this.encryptionKey = null;
     }
+    const configuredDeadLetterSize = Number(this.config.get<string>('WEBHOOK_DEAD_LETTER_MAX_SIZE'));
+    this.deadLetterMaxSize = Number.isSafeInteger(configuredDeadLetterSize) && configuredDeadLetterSize > 0
+      ? configuredDeadLetterSize
+      : DEFAULT_DEAD_LETTER_MAX_SIZE;
+  }
+
+  getDeadLetterDeliveries(): WebhookDeadLetter[] {
+    return this.deadLetterQueue.map((entry) => ({ ...entry }));
+  }
+
+  private enqueueDeadLetter(registration: StoredWebhookRegistration, payload: unknown, error: Error): void {
+    this.deadLetterQueue.push({
+      id: crypto.randomUUID(),
+      registrationId: registration.id,
+      url: registration.url,
+      payload,
+      error: error.message,
+      failedAt: new Date(),
+    });
+    while (this.deadLetterQueue.length > this.deadLetterMaxSize) this.deadLetterQueue.shift();
+    this.logger.warn(`Webhook delivery moved to dead-letter queue: ${registration.id}`);
   }
 
   /**
@@ -205,6 +238,7 @@ export class WebhooksService implements OnApplicationShutdown {
           this.logger.error(
             `All delivery attempts failed for policy webhook ${registration.id} → ${registration.url}: ${(err as Error).message}`,
           );
+          this.enqueueDeadLetter(registration, payload, err as Error);
           return {
             registrationId: registration.id,
             url: registration.url,
@@ -255,6 +289,7 @@ export class WebhooksService implements OnApplicationShutdown {
           this.logger.error(
             `All delivery attempts failed for claim webhook ${registration.id} → ${registration.url}: ${(err as Error).message}`,
           );
+          this.enqueueDeadLetter(registration, payload, err as Error);
           return {
             registrationId: registration.id,
             url: registration.url,
@@ -305,6 +340,7 @@ export class WebhooksService implements OnApplicationShutdown {
           this.logger.error(
             `All delivery attempts failed for policy oracle key change webhook ${registration.id} → ${registration.url}: ${(err as Error).message}`,
           );
+          this.enqueueDeadLetter(registration, payload, err as Error);
           return {
             registrationId: registration.id,
             url: registration.url,

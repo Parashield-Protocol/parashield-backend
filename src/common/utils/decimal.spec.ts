@@ -53,13 +53,15 @@ describe('decimal utils (#712)', () => {
       expect(parseDecimalScaled(1e21)).toBe(10n ** 28n);
     });
 
-    it('rounds digits beyond the scale half away from zero', () => {
-      // 0.00000005 -> 0.0000001
-      expect(parseDecimalScaled('0.00000005')).toBe(1n);
-      // 1.23456789 -> 1.2345679
-      expect(parseDecimalScaled('1.23456789')).toBe(12_345_679n);
-      // -1.23456785 -> -1.2345679
-      expect(parseDecimalScaled('-1.23456785')).toBe(-12_345_679n);
+    it('floors digits beyond the scale by default to match on-chain values', () => {
+      expect(parseDecimalScaled('0.00000005')).toBe(0n);
+      expect(parseDecimalScaled('1.23456789')).toBe(12_345_678n);
+      expect(parseDecimalScaled('-1.23456785')).toBe(-12_345_678n);
+    });
+
+    it('supports explicit half-away-from-zero rounding', () => {
+      expect(parseDecimalScaled('0.00000005', 7, 'half-away-from-zero')).toBe(1n);
+      expect(parseDecimalScaled('-1.23456785', 7, 'half-away-from-zero')).toBe(-12_345_679n);
     });
 
     it('honours a custom scale', () => {

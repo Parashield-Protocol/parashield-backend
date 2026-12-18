@@ -117,7 +117,9 @@ function toPlainDecimalString(value: unknown): string {
 
 /**
  * Parse a decimal value into an exact `BigInt` scaled by 10^`scale`
- * (default {@link DEFAULT_DECIMAL_SCALE}).
+ * (default {@link DEFAULT_DECIMAL_SCALE}). Values are truncated by default so
+ * the result matches the on-chain floor semantics; callers that need display
+ * rounding must opt into `half-away-from-zero` explicitly.
  *
  * Accepts a string, finite number or bigint. Sign is preserved; scientific
  * notation (including the `1e-7` form that `String(number)` produces for small
@@ -138,7 +140,7 @@ export type DecimalRounding = 'half-away-from-zero' | 'truncate';
 export function parseDecimalScaled(
   value: unknown,
   scale: number = DEFAULT_DECIMAL_SCALE,
-  rounding: DecimalRounding = 'half-away-from-zero',
+  rounding: DecimalRounding = 'truncate',
 ): bigint {
   if (!Number.isInteger(scale) || scale < 0) {
     throw new InvalidDecimalError(`Invalid decimal scale: ${scale}`);

@@ -104,6 +104,19 @@ describe('WebhooksService', () => {
     ).resolves.toEqual([]);
   });
 
+  it('#1030 — records exhausted deliveries in a bounded dead-letter queue', async () => {
+    const { service } = build([
+      { id: 'failed', url: 'https://failed.test', secret: null, events: ['policy.status.change'], isActive: true, createdAt: new Date() },
+    ]);
+    jest.spyOn(global, 'fetch').mockRejectedValue(new Error('receiver unavailable'));
+
+    await service.notifyPolicyStatusChange({ policyId: 'p1', fromStatus: 'ACTIVE', toStatus: 'CLAIMED', timestamp: 1 });
+
+    expect(service.getDeadLetterDeliveries()).toEqual([
+      expect.objectContaining({ registrationId: 'failed', url: 'https://failed.test', error: 'receiver unavailable' }),
+    ]);
+  });
+
   describe('#606 — webhook secret encryption at rest', () => {
     const SECRET_KEY = 'test-encryption-key-32-bytes-long!';
 
