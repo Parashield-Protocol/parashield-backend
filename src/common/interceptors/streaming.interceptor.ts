@@ -228,8 +228,21 @@ export class StreamingInterceptor implements NestInterceptor {
                 passThrough.end();
               }
             } catch (err) {
+              // #1068 — write a final NDJSON error line instead of destroying
+              // the stream outright, so clients parsing line-by-line see an
+              // explicit error marker rather than a silently truncated array.
               if (!passThrough.destroyed) {
-                passThrough.destroy(err instanceof Error ? err : new Error(String(err)));
+                try {
+                  passThrough.write(
+                    JSON.stringify({
+                      error: true,
+                      message: err instanceof Error ? err.message : String(err),
+                    }) + '\n',
+                  );
+                } catch {
+                  // Stream is already broken; nothing more we can write.
+                }
+                passThrough.end();
               }
               cleanup();
             }

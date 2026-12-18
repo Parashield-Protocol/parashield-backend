@@ -229,6 +229,7 @@ export class StatusEventsService implements OnModuleInit, OnModuleDestroy {
     policyId: string,
     arg2: ((event: PolicyStatusEvent) => void) | string,
     arg3?: ((event: PolicyStatusEvent) => void) | string,
+    onUnauthorized?: () => void,
   ): () => void {
     let listener: (event: PolicyStatusEvent) => void;
     let subscriberWallet: string | undefined;
@@ -295,6 +296,9 @@ export class StatusEventsService implements OnModuleInit, OnModuleDestroy {
                 `Unauthorized subscription attempt for policy ${policyId} by wallet ${subscriberWallet}`,
               );
               this.emitter.off(`policy:${policyId}`, wrappedListener);
+              // #1065 — surface the rejection instead of just dropping
+              // future events silently; the caller closes the stream.
+              onUnauthorized?.();
             }
           })
           .catch((err) => {
@@ -327,6 +331,7 @@ export class StatusEventsService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(
         `Unauthenticated subscription attempt for policy ${policyId} without subscriber wallet`,
       );
+      onUnauthorized?.();
     }
 
     this.emitter.on(`policy:${policyId}`, wrappedListener);

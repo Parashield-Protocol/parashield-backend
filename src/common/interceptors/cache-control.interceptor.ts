@@ -14,7 +14,6 @@ import {
   CallHandler,
 } from "@nestjs/common";
 import { Observable } from "rxjs";
-import { tap } from "rxjs/operators";
 import type { Response } from "express";
 
 @Injectable()
@@ -25,13 +24,16 @@ export class CacheControlInterceptor implements NestInterceptor {
     const ctx = context.switchToHttp();
     const res = ctx.getResponse<Response>();
 
-    return next.handle().pipe(
-      tap(() => {
-        res.setHeader("Cache-Control", this.directives);
-        res.setHeader("Pragma", "no-cache");
-        res.setHeader("Expires", "0");
-      }),
-    );
+    // Set headers before the handler runs (#1067) so they are present on
+    // error responses too (e.g. 403/404), not just successful ones — a
+    // `tap()` on the response stream never fires when the handler throws,
+    // which would otherwise let intermediary caches store sensitive error
+    // bodies for claim/policy reads.
+    res.setHeader("Cache-Control", this.directives);
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    return next.handle();
   }
 }
 

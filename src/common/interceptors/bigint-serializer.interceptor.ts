@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
+import { Prisma } from '@prisma/client';
 
 /**
  * BigIntSerializerInterceptor — recursively converts BigInt values in
@@ -42,6 +43,16 @@ export function serializeBigInt(value: unknown): unknown {
 
   if (value instanceof Date || value instanceof RegExp) {
     return value;
+  }
+
+  // #1066 — Prisma.Decimal fields (coverageXlm, premiumPaid, threshold,
+  // coverageMin/Max, coverageAmount, payoutAmount) are objects at runtime,
+  // not primitives. Without this check they fall through to the generic
+  // object branch below and serialize as their internal {d, e, s} shape
+  // instead of the decimal string the frontend expects, silently losing
+  // precision/meaning.
+  if (value instanceof Prisma.Decimal) {
+    return value.toString();
   }
 
   if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
