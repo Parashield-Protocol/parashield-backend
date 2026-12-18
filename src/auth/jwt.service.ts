@@ -170,13 +170,14 @@ export class JwtService {
    * across all rotations so reuse of any token in the family can invalidate
    * the entire chain.
    */
-  signRefresh(walletAddress: string, family?: string): string {
+  signRefresh(walletAddress: string, family?: string, role?: string, admin?: boolean): string {
     const tokenFamily = family ?? crypto.randomUUID();
     const payload: JwtPayload = {
       walletAddress,
       type: "refresh",
       family: tokenFamily,
       jti: crypto.randomUUID(),
+      ...(role !== undefined ? { role, admin: admin === true } : {}),
     };
     const options: jwt.SignOptions = {
       algorithm: 'HS256',
@@ -232,8 +233,11 @@ export class JwtService {
     }
 
     // Issue new tokens in the same family
-    const accessToken = this.sign(decoded.walletAddress, family);
-    const refreshToken = this.signRefresh(decoded.walletAddress, family);
+    // #1007 — keep the caller's role/admin claims across rotation.
+    const accessToken = decoded.role !== undefined
+      ? this.signWithRole(decoded.walletAddress, decoded.role, decoded.admin === true)
+      : this.sign(decoded.walletAddress, family);
+    const refreshToken = this.signRefresh(decoded.walletAddress, family, decoded.role, decoded.admin);
 
     return { accessToken, refreshToken };
   }
