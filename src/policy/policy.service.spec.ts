@@ -124,7 +124,7 @@ describe("PolicyService.calculatePremium", () => {
     // coverage=1000, rate=500 (5%), duration=30 days
     // expected = Math.ceil(1000 * 500 * 30 / (10000 * 30)) = Math.ceil(50) = 50
     const premium = service.calculatePremium(1000, 500, 30);
-    expect(premium).toBe(50);
+    expect(premium).toBe("50");
   });
 
   it("should return the same premium regardless of duration", () => {
@@ -143,8 +143,8 @@ describe("PolicyService.calculatePremium", () => {
 
     for (const [coverage, rate] of testCases) {
       const premium = service.calculatePremium(coverage, rate, 30);
-      expect(premium).toBeGreaterThan(0);
-      expect(Number.isInteger(premium)).toBe(true);
+      expect(Number(premium)).toBeGreaterThan(0);
+      expect(Number.isInteger(Number(premium))).toBe(true);
     }
   });
 
@@ -585,7 +585,7 @@ describe("PolicyService.calculatePremium", () => {
   describe("calculatePremium — BigInt arithmetic (issue #139)", () => {
     it("returns the same result as float for exact multiples", () => {
       // coverage=1000, rate=500, duration=30 → 1000*500*30 / 300000 = 50 exactly
-      expect(service.calculatePremium(1000, 500, 30)).toBe(50);
+      expect(service.calculatePremium(1000, 500, 30)).toBe("50");
     });
 
     it("rejects out-of-range inputs", () => {
@@ -597,7 +597,7 @@ describe("PolicyService.calculatePremium", () => {
 
     it("rounds up when result is not a whole number", () => {
       // coverage=10, rate=100, duration=30 → 10*100*30 / 300000 = 0.1 → ceil = 1
-      expect(service.calculatePremium(10, 100, 30)).toBe(1);
+      expect(service.calculatePremium(10, 100, 30)).toBe("1");
     });
 
     it("does not accumulate floating-point error on large coverage", () => {
@@ -606,15 +606,15 @@ describe("PolicyService.calculatePremium", () => {
       // numerator = 999999999 * 9999 * 365 = 3649635 * 999999999 = 3649631350364365
       // floored = 3649631350364365 / 300000 = 12165437834 remainder 164365 → ceil = 12165437835
       const result = service.calculatePremium(999999999, 9999, 365);
-      expect(result).toBe(Number(
+      expect(result).toBe(
         (() => {
           const n = BigInt(999999999) * BigInt(9999) * BigInt(365);
           const d = BigInt(300000);
           const f = n / d;
           return n % d > 0n ? f + 1n : f;
-        })()
-      ));
-      expect(Number.isInteger(result)).toBe(true);
+        })().toString()
+      );
+      expect(Number.isInteger(Number(result))).toBe(true);
     });
   });
 

@@ -12,6 +12,7 @@ import { UpdatePolicyDto } from './dto/update-policy.dto';
 import { WebhooksService } from '../common/events/webhooks.service';
 import { StatusEventsService, PolicyOracleKeyChangeEvent } from '../common/events/status-events.service';
 import { nextPremiumRateVersion, snapshotPremiumRate } from './premium-rate-versioning';
+import { createHash } from 'crypto';
 
 const STROOPS_PER_XLM = 10_000_000n;
 
@@ -44,7 +45,9 @@ export interface PolicySummary {
   productId:      string;
   policyholder:   string;
   coverage:       string;
-  premiumPaid:    string;
+  // #992 — nullable to match the DB column; getPolicy/findByPolicyholder
+  // must not assume every stored or on-chain policy has a non-null premium.
+  premiumPaid:    string | null;
   oracleKey:      string;
   startTime:      number;
   endTime:        number;
@@ -120,7 +123,7 @@ export class PolicyService {
    * PolicyEngine contract's on-chain formula:
    *   premium = ceil(coverage * rate * duration / (10000 * 30))
    */
-  calculatePremium(coverageXlm: number | string, premiumRate: number, durationDays: number): number {
+  calculatePremium(coverageXlm: number | string, premiumRate: number, durationDays: number): string {
     // BigInt cannot overflow, but unbounded inputs make the arithmetic
     // needlessly expensive and can yield a premium that no longer fits in a
     // Number. Reject out-of-range values before converting.
@@ -149,7 +152,9 @@ export class PolicyService {
     // down for remainders < 0.5, allowing the pool to collect less than the
     // actuarial cost of coverage. Ceiling ensures the pool always collects at
     // least the full computed premium, keeping it solvent for payouts.
-    return Number(remainder > 0n ? floored + 1n : floored);
+    // #989 — returned as a string (not Number) so premiums above
+    // Number.MAX_SAFE_INTEGER aren't silently corrupted by the BigInt→Number cast.
+    return (remainder > 0n ? floored + 1n : floored).toString();
   }
 
   /**
@@ -748,7 +753,7 @@ export class PolicyService {
         productId:    dbPolicy.productId,
         policyholder: dbPolicy.policyholder,
         coverage:     dbPolicy.coverageXlm.toString(),
-        premiumPaid:  dbPolicy.premiumPaid.toString(),
+        premiumPaid:  dbPolicy.premiumPaid?.toString() ?? null,
         oracleKey:    dbPolicy.oracleKey,
         startTime:    Math.floor(dbPolicy.startTime.getTime() / 1000),
         endTime:      Math.floor(dbPolicy.endTime.getTime() / 1000),
@@ -804,7 +809,7 @@ export class PolicyService {
         productId:    onChain.product_id,
         policyholder: onChain.policyholder,
         coverage:     String(onChain.coverage),
-        premiumPaid:  String(onChain.premium_paid),
+        premiumPaid:  onChain.premium_paid != null ? String(onChain.premium_paid) : null,
         oracleKey:    onChain.oracle_key,
         startTime:    Number(onChain.start_time),
         endTime:      Number(onChain.end_time),
@@ -888,7 +893,10 @@ export class PolicyService {
 
       const total = Number(countResult[0]?.count ?? 0);
       const elapsedMs = Date.now() - start;
-      this.logger.log(`[#731 perf] Full-text policy search executed in ${elapsedMs}ms for query "${sanitizedQuery}" (found ${total} records)`);
+      // #988 — the raw query may contain PII; log only its length and a hash
+      // so search performance is still traceable without exposing user input.
+      const queryHash = createHash('sha256').update(sanitizedQuery, 'utf8').digest('hex').slice(0, 12);
+      this.logger.log(`[#731 perf] Full-text policy search executed in ${elapsedMs}ms for query len=${sanitizedQuery.length} hash=${queryHash} (found ${total} records)`);
 
       const data: PolicySummary[] = rows.map((p) => ({
         id: p.id,
@@ -929,7 +937,7 @@ export class PolicyService {
         productId: p.productId,
         policyholder: p.policyholder,
         coverage: p.coverageXlm.toString(),
-        premiumPaid: p.premiumPaid.toString(),
+        premiumPaid: p.premiumPaid?.toString() ?? null,
         oracleKey: p.oracleKey,
         startTime: Math.floor(p.startTime.getTime() / 1000),
         endTime: Math.floor(p.endTime.getTime() / 1000),
@@ -953,7 +961,7 @@ export class PolicyService {
       productId:    p.productId,
       policyholder: p.policyholder,
       coverage:     p.coverageXlm.toString(),
-      premiumPaid:  p.premiumPaid.toString(),
+      premiumPaid:  p.premiumPaid?.toString() ?? null,
       oracleKey:    p.oracleKey,
       startTime:    Math.floor(p.startTime.getTime() / 1000),
       endTime:      Math.floor(p.endTime.getTime() / 1000),
@@ -1158,6 +1166,18 @@ export class PolicyService {
     const isOracleKeyChanged = dto.oracleKey !== undefined && dto.oracleKey !== null && dto.oracleKey !== existing.oracleKey;
     const isStartTimeChanged = startTime.getTime() !== existing.startTime.getTime();
     const isEndTimeChanged = endTime.getTime() !== existing.endTime.getTime();
+
+    // #991 — createPolicy bounds duration by product.maxDuration; re-check it
+    // here too, or updatePolicy could extend coverage past that bound with no
+    // corresponding premium adjustment.
+    if (isStartTimeChanged || isEndTimeChanged) {
+      const durationDays = (endTime.getTime() - startTime.getTime()) / (24 * 3600 * 1000);
+      if (durationDays > existing.product.maxDuration) {
+        throw new BadRequestException(
+          `Duration ${durationDays} days exceeds product's maximum duration of ${existing.product.maxDuration} days`,
+        );
+      }
+    }
 
     if (!isOracleKeyChanged && !isStartTimeChanged && !isEndTimeChanged) {
       return {
