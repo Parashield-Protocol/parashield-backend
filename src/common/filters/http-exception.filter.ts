@@ -81,7 +81,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     }
 
     // Extract human-readable string message
-    const message = this.extractMessage(rawResponse);
+    // #998 — never expose the raw exception message on 5xx responses.
+    const message =
+      status >= 500 ? 'Internal server error' : this.extractMessage(rawResponse);
 
     // Extract retryAfter header for 429 rate limit responses
     const retryAfter = this.extractRetryAfter(rawResponse);
