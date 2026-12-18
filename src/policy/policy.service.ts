@@ -355,10 +355,13 @@ export class PolicyService {
    * Called after the on-chain transaction is confirmed.
    */
   async createPolicy(dto: BuyPolicyDto | ConfirmPolicyDto, txHash: string) {
-    // Use Unix seconds to avoid millisecond rounding vs Soroban contract timestamps (#113)
-    const nowSeconds = Math.floor(Date.now() / 1000);
+    // nowMs preserves sub-second precision for the DB startTime so two policies
+    // purchased in the same wall-clock second get distinct timestamps (#985).
+    // nowSeconds is kept for Soroban on-chain timestamp compatibility (#113).
+    const nowMs = Date.now();
+    const nowSeconds = Math.floor(nowMs / 1000);
     const endTimeSeconds = nowSeconds + dto.duration * 24 * 3600;
-    const now = new Date(nowSeconds * 1000);
+    const now = new Date(nowMs);
     const endTime = new Date(endTimeSeconds * 1000);
 
     const product = await this.getProductById(dto.productId);
