@@ -56,6 +56,39 @@ export class AuthMiddleware implements NestMiddleware {
     return /ECONNREFUSED|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|connection|timeout|unavailable/i.test(message);
   }
 
+  /**
+   * #1084 — atomically get-and-delete the Redis nonce so two concurrent
+   * requests with the same signed headers cannot both pass verification
+   * before either consumes it. Mirrors AuthController#consumeNonce.
+   * Uses Redis GETDEL (Redis >= 6.2) or an atomic Lua script fallback.
+   */
+  private async consumeRedisNonce(address: string): Promise<string | null> {
+    const key = `auth:nonce:${address}`;
+    try {
+      if (typeof this.redis.getdel === 'function') {
+        const val = await this.redis.getdel(key);
+        if (val !== undefined && val !== null) return val;
+        return null;
+      }
+    } catch {
+      // Fall through to Lua fallback if GETDEL is not supported.
+    }
+
+    const lua = `
+      local val = redis.call('GET', KEYS[1])
+      if val then
+        redis.call('DEL', KEYS[1])
+      end
+      return val
+    `;
+    try {
+      const res = await this.redis.eval(lua, 1, key);
+      return (res as string | null) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   async use(req: Request & { wallet?: string }, res: Response, next: NextFunction): Promise<void> {
     const address   = req.headers['x-wallet-address'] as string | undefined;
     const signature = req.headers['x-wallet-signature'] as string | undefined;
@@ -119,19 +152,21 @@ export class AuthMiddleware implements NestMiddleware {
     // Verify the message matches a stored, unexpired server-issued challenge.
     // #969 — Redis (`auth:nonce:`) is the authoritative nonce store (the same
     // key /auth/login consumes); the DB row is only a fallback mirror.
+    // #1084 — consume (not just read) the nonce from whichever store has it,
+    // atomically, so a concurrent duplicate request cannot also observe it.
     let challenge: { nonce: string; expiresAt: Date | null } | null = null;
     let fromRedis = false;
     try {
-      const redisNonce = await this.redis.get(`auth:nonce:${address}`);
+      const redisNonce = await this.consumeRedisNonce(address);
       if (redisNonce) {
         // Redis TTL already guarantees the nonce has not expired.
         challenge = { nonce: redisNonce, expiresAt: null };
         fromRedis = true;
       } else {
-        challenge = await this.prisma.authChallenge.findUnique({
+        challenge = await this.prisma.authChallenge.delete({
           where:  { walletAddress: address },
           select: { nonce: true, expiresAt: true },
-        });
+        }).catch(() => null);
       }
     } catch (err) {
       // #742 — distinguish infrastructure failures (network partition, DB/Redis
