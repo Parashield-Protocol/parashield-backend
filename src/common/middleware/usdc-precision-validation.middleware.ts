@@ -10,12 +10,8 @@ import { Request, Response, NextFunction } from 'express';
  * that they conform to the 7-decimal constraint before processing.
  *
  * Fields checked (case-insensitive):
- * - amount
- * - premium
- * - coverageAmount
- * - payoutAmount
- * - minPayout
- * - maxPayout
+ * - threshold, coverageMin, coverageMax (CreateProductDto/UpdateProductDto)
+ * - coverageXlm (BuyPolicyDto/ConfirmPolicyDto)
  *
  * The middleware recursively validates nested objects and arrays. Any field
  * name matching the above list (case-insensitive) is checked for precision.
@@ -30,14 +26,10 @@ export class UsdcPrecisionValidationMiddleware implements NestMiddleware {
   
   // Field names that should be validated for USDC precision
   private readonly AMOUNT_FIELDS = new Set([
-    'amount',
-    'premium',
-    'coverageamount',
-    'payoutamount',
-    'minpayout',
-    'maxpayout',
-    'coveragexlm',      // BuyPolicyDto, ConfirmPolicyDto
-    'premiumpaid',      // Additional DTO fields that hold amounts
+    'threshold',
+    'coveragemin',
+    'coveragemax',
+    'coveragexlm',
   ]);
 
   use(req: Request, res: Response, next: NextFunction) {
