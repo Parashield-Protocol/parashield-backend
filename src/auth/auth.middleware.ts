@@ -174,15 +174,12 @@ export class AuthMiddleware implements NestMiddleware {
     try {
       const messageBuffer = Buffer.from(message, 'utf8');
       const nonceBuffer = Buffer.from(challenge.nonce, 'utf8');
-      // Pad the shorter buffer so timingSafeEqual always compares equal-length
-      // buffers — avoids leaking the expected nonce length via a timing
-      // side-channel on the length check (see #551).
-      const maxLen = Math.max(messageBuffer.length, nonceBuffer.length);
-      const paddedMessage = Buffer.alloc(maxLen, 0);
-      const paddedNonce   = Buffer.alloc(maxLen, 0);
-      messageBuffer.copy(paddedMessage);
-      nonceBuffer.copy(paddedNonce);
-      if (!timingSafeEqual(paddedMessage, paddedNonce)) {
+      // #1005 — require an exact length and content match. The old zero-padded
+      // comparison accepted `nonce + NUL bytes` as equal to the nonce.
+      if (
+        messageBuffer.length !== nonceBuffer.length ||
+        !timingSafeEqual(messageBuffer, nonceBuffer)
+      ) {
         this.logger.warn(`Header-auth rejected: message does not match nonce for ${this.truncateAddress(address)}`);
         this.unauthorized(res, { statusCode: 401, message: 'Invalid challenge message' });
         return;
