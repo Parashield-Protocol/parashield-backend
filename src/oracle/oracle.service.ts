@@ -40,10 +40,21 @@ export class CircuitBreaker {
     private readonly name: string,
     private readonly failureThreshold: number = 5,
     private readonly resetTimeoutMs: number = 30_000,
+    private readonly probeTimeoutMs: number = 15_000,
   ) {
     this.logger = new Logger(`CircuitBreaker:${name}`);
   }
 
+  /**
+   * Returns the current state, transitioning OPEN -> HALF_OPEN once
+   * `resetTimeoutMs` has elapsed.
+   *
+   * #994 — this mutation and the `probeInFlight` claim that follows in
+   * `execute()` cannot race across concurrent callers: Node.js runs
+   * synchronous code to completion before yielding to another call, and
+   * there is no `await` between this check and the claim, so no other
+   * call can observe a half-transitioned state in between.
+   */
   getState(): CircuitState {
     if (
       this.state === CircuitState.OPEN &&
@@ -54,6 +65,35 @@ export class CircuitBreaker {
       this.logger.warn(`Circuit half-open — allowing probe request (previously failed ${this.failureCount} times)`);
     }
     return this.state;
+  }
+
+  /**
+   * #993 — races fn() against probeTimeoutMs so a probe that never settles
+   * can't leave `probeInFlight` stuck forever. The timeout rejection flows
+   * through the normal catch -> onFailure() path, which always clears
+   * `probeInFlight`.
+   */
+  private withProbeTimeout<T>(fn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Circuit breaker probe for "${this.name}" timed out after ${this.probeTimeoutMs}ms`,
+          ),
+        );
+      }, this.probeTimeoutMs);
+      timer.unref?.();
+      fn().then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   async execute<T>(fn: () => Promise<T>): Promise<T> {
@@ -81,7 +121,10 @@ export class CircuitBreaker {
     }
 
     try {
-      const result = await fn();
+      const result =
+        currentState === CircuitState.HALF_OPEN
+          ? await this.withProbeTimeout(fn)
+          : await fn();
       this.onSuccess();
       return result;
     } catch (error) {
