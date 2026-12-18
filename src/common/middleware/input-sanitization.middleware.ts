@@ -1,8 +1,11 @@
-import { Injectable, NestMiddleware } from '@nestjs/common';
+import { BadRequestException, Injectable, NestMiddleware } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
 
 // Keys that can be used for prototype pollution; dropped from request bodies.
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// #1062 — bodies nested deeper than this are rejected (400) rather than left unsanitized.
+export const MAX_SANITIZE_DEPTH = 10;
 
 /**
  * InputSanitizationMiddleware (#380) — sanitizes user-provided strings in
@@ -46,14 +49,20 @@ export class InputSanitizationMiddleware implements NestMiddleware {
   }
 }
 
-function sanitize(value: unknown): unknown {
+function sanitize(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') return sanitizeString(value);
 
   if (value !== null && typeof value === 'object') {
     if (Buffer.isBuffer(value)) return value;
+    if (depth > MAX_SANITIZE_DEPTH) {
+      throw new BadRequestException({
+        code: 'PAYLOAD_TOO_COMPLEX',
+        message: `Request body is nested deeper than ${MAX_SANITIZE_DEPTH} levels`,
+      });
+    }
 
     if (Array.isArray(value)) {
-      return value.map((item) => sanitize(item));
+      return value.map((item) => sanitize(item, depth + 1));
     }
 
     const plain = Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null;
@@ -62,7 +71,7 @@ function sanitize(value: unknown): unknown {
     const result: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) {
       if (FORBIDDEN_KEYS.has(key)) continue;
-      result[key] = sanitize(item);
+      result[key] = sanitize(item, depth + 1);
     }
     return result;
   }

@@ -167,7 +167,7 @@ export function validateWebhookEndpoint(rawUrl: string): void {
  * #XXX — DNS rebinding protection: validates at both registration (hostname check)
  * and delivery time (resolved IP check).
  */
-export async function validateWebhookEndpointAtDelivery(rawUrl: string): Promise<void> {
+export async function validateWebhookEndpointAtDelivery(rawUrl: string): Promise<string[]> {
   if (!rawUrl || typeof rawUrl !== 'string') {
     throw new BadRequestException('Webhook URL is required');
   }
@@ -218,7 +218,9 @@ export async function validateWebhookEndpointAtDelivery(rawUrl: string): Promise
     // If we got addresses, validate that at least one is public/external
     // A successful DNS resolution that returns only private IPs is a rebinding attack
     if (addresses.length > 0) {
-      const allAddressesArePrivate = addresses.every((addr) => {
+      // #1063 — block when ANY resolved address is private: a mixed answer
+      // (one public, one private) lets the connection land on the private IP.
+      const anyAddressIsPrivate = addresses.some((addr) => {
         if (net.isIPv4(addr)) {
           return isPrivateIPv4(addr);
         } else if (net.isIPv6(addr)) {
@@ -227,13 +229,14 @@ export async function validateWebhookEndpointAtDelivery(rawUrl: string): Promise
         return false;
       });
 
-      if (allAddressesArePrivate) {
+      if (anyAddressIsPrivate) {
         throw new BadRequestException(
-          `Webhook delivery blocked: all resolved addresses for ${hostname} are private or internal (${addresses.join(', ')})`,
+          `Webhook delivery blocked: ${hostname} resolves to a private or internal address (${addresses.join(', ')})`,
         );
       }
     }
     // If resolution returns no addresses, let the fetch attempt proceed and fail naturally
+    return addresses;
   } catch (err) {
     // If the error is already a BadRequestException (from our validation), re-throw it
     if (err instanceof BadRequestException) {
@@ -241,6 +244,7 @@ export async function validateWebhookEndpointAtDelivery(rawUrl: string): Promise
     }
     // DNS resolution errors (ENOTFOUND, etc.) should not block delivery — let fetch fail naturally
     // This prevents legitimate scenarios where DNS is temporarily unavailable
+    return [];
   }
 }
 
