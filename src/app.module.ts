@@ -29,6 +29,7 @@ import {
   SERVER_TIMEOUT_MS,
 } from './common/middleware/request-timeout.middleware';
 import { UsdcPrecisionValidationMiddleware } from './common/middleware/usdc-precision-validation.middleware';
+import { RequestContextMiddleware } from './common/middleware/request-context.middleware';
 
 /**
  * Validate loaded environment configuration at startup without mutating input.
@@ -252,6 +253,7 @@ function validateConfig(config: Record<string, unknown>): Record<string, unknown
     RequestTimeoutMiddleware,
     InputSanitizationMiddleware,
     UsdcPrecisionValidationMiddleware,
+    RequestContextMiddleware,
     IdempotencyMiddleware,
   ],
 })
@@ -260,6 +262,7 @@ export class AppModule implements NestModule {
     consumer
       .apply(
         RequestTimeoutMiddleware,
+        RequestContextMiddleware,
         InputSanitizationMiddleware,
         UsdcPrecisionValidationMiddleware,
         IdempotencyMiddleware,
