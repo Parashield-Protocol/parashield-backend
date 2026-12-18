@@ -278,7 +278,7 @@ export class PolicyController {
                     productId:   { type: 'string' },
                     productName: { type: 'string' },
                     coverageXlm: { type: 'number' },
-                    premiumXlm:  { type: 'number' },
+                    premiumXlm:  { type: 'string' },
                     duration:    { type: 'number' },
                     wallet:      { type: 'string' },
                   },

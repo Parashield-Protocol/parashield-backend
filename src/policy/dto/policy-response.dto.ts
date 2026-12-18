@@ -51,8 +51,8 @@ export class PolicyResponseDto {
   @ApiProperty({ description: 'Coverage amount in XLM (7-decimal fixed point)' })
   coverageXlm: string;
 
-  @ApiProperty({ description: 'Premium paid in XLM (7-decimal fixed point)' })
-  premiumPaid: string;
+  @ApiProperty({ description: 'Premium paid in XLM (7-decimal fixed point)', nullable: true })
+  premiumPaid: string | null;
 
   @ApiProperty({ description: 'Oracle data key used for trigger evaluation' })
   oracleKey: string;
