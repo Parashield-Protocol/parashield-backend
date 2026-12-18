@@ -10,6 +10,13 @@ import { StellarService } from '../stellar/stellar.service';
 import { HealthResponseDto, HealthChecksDto, DatabaseCheckDto, StellarCheckDto, StellarNetworkCheckDto, QueueCheckDto, ExternalApisDto, ExternalApiCheckDto, DatabasePoolDto, DatabaseThroughputDto, RedisMemoryDto, WorkerHeartbeatDto, DatabaseReplicationDto } from './dto/health-response.dto';
 import { WORKER_HEARTBEATS } from '../common/worker-heartbeat';
 
+// #1020 — npm_package_version is only set when the process is launched via
+// `npm run ...`; production runs `node dist/main` directly (see
+// entrypoint.sh), so that env var is never set there and version always
+// reported as "unknown". Read it straight from package.json instead.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const APP_VERSION: string = require('../../package.json').version ?? 'unknown';
+
 // #191 — default floor below which the keeper account is considered too low
 // to reliably keep paying transaction fees. Overridable via
 // KEEPER_MIN_BALANCE_XLM for deployments with different fee/volume profiles.
@@ -774,7 +781,7 @@ export class HealthController {
       status:    healthy ? 'ok' : 'degraded',
       timestamp: new Date().toISOString(),
       service:   'parashield-api',
-      version:   this.config.get<string>('npm_package_version') ?? process.env.npm_package_version ?? 'unknown',
+      version:   this.config.get<string>('npm_package_version') ?? process.env.npm_package_version ?? APP_VERSION,
       commitSha: this.config.get<string>('GIT_COMMIT_SHA') ?? process.env.GIT_COMMIT_SHA ?? 'unknown',
       responseTimeMs: Date.now() - startTime,
       uptimeMs: Math.round(process.uptime() * 1000),
