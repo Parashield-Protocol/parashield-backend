@@ -1,9 +1,11 @@
-import { Controller, Post, Body, Get } from '@nestjs/common';
+import { Controller, Post, Body, Get, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiExtraModels, getSchemaPath } from '@nestjs/swagger';
 import { ApiErrorResponse } from '../swagger/api-error-responses';
 import { WebhooksService } from '../events/webhooks.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { OperatorAuthGuard } from '../../auth/operator-auth.guard';
+import { AdminRoleGuard } from '../../auth/admin-role.guard';
 import {
   RegisterWebhookDto,
   WebhookRegistrationResponseDto,
@@ -37,6 +39,7 @@ export class WebhooksController {
    * when a JWT is presented).
    */
   @Post('register')
+  @UseGuards(OperatorAuthGuard, AdminRoleGuard)
   @Throttle(REGISTER_THROTTLE)
   @ApiOperation({
     summary: 'Register a webhook for real-time event notifications',
@@ -58,6 +61,8 @@ export class WebhooksController {
   @ApiBearerAuth()
   @ApiResponse({ status: 201, description: 'Webhook registered successfully', schema: { $ref: getSchemaPath(WebhookRegistrationResponseDto) } })
   @ApiErrorResponse(400, 'Request body failed validation (missing url, unsupported event type, etc.).', undefined, 'url must be a URL address; events must contain only supported event types')
+  @ApiErrorResponse(401, 'Missing or invalid operator API key or admin bearer token.', undefined, 'Missing or invalid operator API key')
+  @ApiErrorResponse(403, 'Admin credentials required (admin JWT or ADMIN_API_KEY).', undefined, 'Admin credentials required')
   @ApiErrorResponse(429, 'Rate limit exceeded — webhook registration allows 10 req / 60 s.', undefined, 'Too many requests. Please try again later.')
   async register(@Body() dto: RegisterWebhookDto) {
     validateWebhookEndpoint(dto.url);
@@ -71,6 +76,7 @@ export class WebhooksController {
 
   /** GET /api/v1/webhooks — list all registered webhooks */
   @Get()
+  @UseGuards(OperatorAuthGuard, AdminRoleGuard)
   @ApiOperation({ summary: 'List all registered webhooks' })
   @ApiBearerAuth()
   @ApiResponse({
@@ -87,6 +93,8 @@ export class WebhooksController {
       ],
     },
   })
+  @ApiErrorResponse(401, 'Missing or invalid operator API key or admin bearer token.', undefined, 'Missing or invalid operator API key')
+  @ApiErrorResponse(403, 'Admin credentials required (admin JWT or ADMIN_API_KEY).', undefined, 'Admin credentials required')
   async list() {
     // #782/#860 — registrations never carry the full HMAC signing secret;
     // the service already reduces it to a last-4-characters hint.
