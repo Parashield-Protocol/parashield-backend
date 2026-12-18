@@ -1252,7 +1252,7 @@ export class PolicyService {
         premiumRate:  dto.premiumRate,
         premiumRateVersion: 1,
         maxDuration:  dto.maxDuration,
-        status:       (dto.status as ProductStatus) ?? ProductStatus.ACTIVE,
+        status:       dto.status ?? ProductStatus.ACTIVE,
       },
     });
     this.logger.log(`Admin created product ${product.id} (${product.name})`);
@@ -1281,7 +1281,7 @@ export class PolicyService {
           premiumRateVersion: nextPremiumRateVersion(existing, dto.premiumRate),
         } : {}),
         ...(dto.maxDuration  !== undefined ? { maxDuration: dto.maxDuration } : {}),
-        ...(dto.status       !== undefined ? { status: dto.status as ProductStatus } : {}),
+        ...(dto.status       !== undefined ? { status: dto.status } : {}),
       },
     });
     this.logger.log(`Admin updated product ${product.id}`);
