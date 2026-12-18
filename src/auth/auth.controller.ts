@@ -80,9 +80,9 @@ export class AuthController {
     const levelKey = `auth:lockout-level:${walletAddress}`;
     try {
       const failures = await this.redis.incr(lockoutKey);
-      if (failures === 1) {
-        await this.redis.expire(lockoutKey, baseLockoutSeconds);
-      }
+      // #1004 — always (re)arm the TTL after INCR so a crash between the two
+      // calls on the first failure cannot leave a counter that never expires.
+      await this.redis.expire(lockoutKey, baseLockoutSeconds);
       // #968 — fire on >= so a skipped exact value still arms the lockout.
       // Level bumps only when the threshold is first reached so later
       // failures in the same window cannot stack progressive backoff.
