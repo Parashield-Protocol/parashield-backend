@@ -589,7 +589,14 @@ export class PolicyController {
         if (!subscriber.closed) {
           subscriber.next({ data: event });
         }
-      }, authedWallet);
+      }, authedWallet, () => {
+        // #1065 — ownership check failed: surface an explicit error event
+        // instead of silently dropping future updates, then close the stream.
+        if (!subscriber.closed) {
+          subscriber.next({ type: 'error', data: { message: 'Policy authorization revoked' } });
+        }
+        cleanup();
+      });
 
       // #491 — detect clients that went away without a clean close. The
       // periodic write fails once the peer is gone, and both that and a
