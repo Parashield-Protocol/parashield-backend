@@ -97,7 +97,11 @@ async function bootstrap() {
   // #711 — also disables Express's X-Powered-By and strips leaky headers such
   // as Server/X-Runtime/Via from every response.
   // #705 — HSTS is enabled to prevent SSL stripping attacks (see the helper).
-  applySecurityHeaders(app);
+  // #1024 — allow connect-src to the configured Soroban RPC / Horizon hosts.
+  const cspConnectSrc = [configService.get<string>('STELLAR_RPC_URL'), configService.get<string>('HORIZON_URL')]
+    .filter((url): url is string => Boolean(url))
+    .map((url) => new URL(url).origin);
+  applySecurityHeaders(app, { extraConnectSrc: cspConnectSrc });
 
   // Response compression — gzip/deflate for text-based responses (JSON, HTML,
   // SSE streams). Runs before route handlers so every response is eligible.
