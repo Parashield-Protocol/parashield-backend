@@ -58,6 +58,23 @@ describe('DatabaseCredentialRotationService', () => {
     expect(process.env.JWT_SECRET).toBe('startup-jwt');
   });
 
+  // #1060 — rotation hands off to new connections; it must not cancel or wait on
+  // queries that are already running on the old ones.
+  it('does not interrupt an in-flight query while rotating credentials', async () => {
+    let finishQuery!: (value: string) => void;
+    const inFlightQuery = new Promise<string>((resolve) => {
+      finishQuery = resolve;
+    });
+    vaultReturns({ DATABASE_URL: NEW_URL });
+
+    await expect(service.refresh()).resolves.toBe(true);
+    // The rotation finished while the query was still running...
+    finishQuery('rows');
+    // ...and the query completes normally afterwards.
+    await expect(inFlightQuery).resolves.toBe('rows');
+    expect(prisma.rotateCredentials).toHaveBeenCalledTimes(1);
+  });
+
   it('does not reconnect when the credentials are unchanged', async () => {
     vaultReturns({ DATABASE_URL: OLD_URL });
 
