@@ -225,7 +225,13 @@ export class ClaimsWorker {
           // #854 — AlreadyProcessed and PolicyNotActive mean a claim already exists or the
           // policy is not in a state to be auto-processed. An ACTIVE policy in that state
           // may have an in-flight claim, so it must not be expired here.
-          const keepStatus = result === CLAIM_RESULT.ALREADY_PROCESSED || result === CLAIM_RESULT.POLICY_NOT_ACTIVE;
+          // #1081 — Failed means autoProcess hit a transient error (RPC blip, missing
+          // product snapshot) and already reverted the policy to ACTIVE for retry; treat
+          // it the same as the above so the worker doesn't immediately re-expire it.
+          const keepStatus =
+            result === CLAIM_RESULT.ALREADY_PROCESSED ||
+            result === CLAIM_RESULT.POLICY_NOT_ACTIVE ||
+            result === CLAIM_RESULT.FAILED;
 
           if (result !== CLAIM_RESULT.PAID && result !== CLAIM_RESULT.PENDING_FINAL_PERIOD && !keepStatus) {
             // #260/#367 — guard on the expected status (captured at query time,
