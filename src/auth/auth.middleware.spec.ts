@@ -54,7 +54,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('authenticates a valid signature against an unexpired, matching challenge', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -71,8 +71,12 @@ describe('AuthMiddleware', () => {
 
     expect(next).toHaveBeenCalled();
     expect(req.wallet).toBe(address);
-    // One-time use: the nonce must be invalidated after a successful auth.
-    expect(mockPrisma.authChallenge.delete).toHaveBeenCalledWith({ where: { walletAddress: address } });
+    // #1084 — one-time use: the nonce is atomically fetched-and-deleted
+    // (not just read) before the signature is even checked.
+    expect(mockPrisma.authChallenge.delete).toHaveBeenCalledWith({
+      where:  { walletAddress: address },
+      select: { nonce: true, expiresAt: true },
+    });
   });
 
   // #179/#182 — the guarantee the whole challenge/response design rests on:
@@ -87,18 +91,18 @@ describe('AuthMiddleware', () => {
     const res = mockResponse();
     const next = jest.fn();
 
-    // First attempt: challenge still exists.
-    mockPrisma.authChallenge.findUnique.mockResolvedValueOnce({
+    // First attempt: challenge still exists, so delete() returns it.
+    mockPrisma.authChallenge.delete.mockResolvedValueOnce({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
     await middleware.use(req, res, next);
     expect(next).toHaveBeenCalledTimes(1);
 
-    // Replay: the real DB row is gone after the delete() above, so the
-    // lookup now returns null — exactly what the middleware would see on
-    // a genuine replay attempt.
-    mockPrisma.authChallenge.findUnique.mockResolvedValueOnce(null);
+    // Replay: the row is already gone after the delete() above, so the
+    // second delete() attempt finds nothing — exactly what the middleware
+    // would see on a genuine replay attempt.
+    mockPrisma.authChallenge.delete.mockResolvedValueOnce(null);
     const replayRes = mockResponse();
     const replayNext = jest.fn();
     await middleware.use(requestWith({ ...req.headers }), replayRes, replayNext);
@@ -108,7 +112,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('rejects a signature that does not match the stored nonce', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -129,7 +133,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('rejects an expired challenge', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() - 1000),
     });
@@ -149,7 +153,7 @@ describe('AuthMiddleware', () => {
   });
 
   it('rejects a signature from a different keypair than the claimed address', async () => {
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -172,7 +176,7 @@ describe('AuthMiddleware', () => {
   it('#365 — uses timingSafeEqual for constant-time nonce comparison', async () => {
     const timingSafeEqualSpy = jest.spyOn(crypto, 'timingSafeEqual');
 
-    mockPrisma.authChallenge.findUnique.mockResolvedValue({
+    mockPrisma.authChallenge.delete.mockResolvedValue({
       nonce,
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -212,7 +216,7 @@ describe('AuthMiddleware', () => {
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.stringContaining('Do not send secret keys') }),
     );
-    expect(mockPrisma.authChallenge.findUnique).not.toHaveBeenCalled();
+    expect(mockPrisma.authChallenge.delete).not.toHaveBeenCalled();
     for (const call of warnSpy.mock.calls) {
       expect(String(call[0])).not.toContain(secret.slice(0, 4));
       expect(String(call[0])).not.toContain(secret.slice(-4));
@@ -234,6 +238,6 @@ describe('AuthMiddleware', () => {
 
     expect(next).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(401);
-    expect(mockPrisma.authChallenge.findUnique).not.toHaveBeenCalled();
+    expect(mockPrisma.authChallenge.delete).not.toHaveBeenCalled();
   });
 });
