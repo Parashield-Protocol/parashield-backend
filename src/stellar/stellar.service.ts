@@ -218,7 +218,8 @@ export class StellarService {
     // #745 — Validate memo length before building the transaction.
     const validMemo = validateMemo(memo);
 
-    if (!/^C[A-BA-HJ-NP-Z0-9]{55}$/.test(contractId)) {
+    // #1000 — validate with StrKey (checksum + version byte), not just a regex.
+    if (!StrKey.isValidContract(contractId)) {
       throw new BadRequestException(
         `Invalid Stellar contract address: ${contractId}`,
       );
