@@ -242,13 +242,6 @@ export class ClaimsService {
       return CLAIM_RESULT.POLICY_NOT_ACTIVE;
     }
 
-    // Expired check — policy.endTime is the authoritative reference, not the
-    // lazily-updated status column (the EXPIRED cron runs at best once an hour).
-    if (new Date() > policy.endTime) {
-      this.logger.warn(`Policy ${policyId} coverage period ended at ${policy.endTime.toISOString()}`);
-      return CLAIM_RESULT.EXPIRED;
-    }
-
     // #258 — evaluate only after endTime. Oracle keys that aggregate a whole
     // period (e.g. a rainfall month) may not be fully ingested until that
     // period has actually elapsed. Evaluating the trigger against a partial
@@ -256,6 +249,10 @@ export class ClaimsService {
     // without touching any state until endTime has actually passed — the next
     // hourly tick will pick this policy back up (it's still ACTIVE with the
     // same endTime) once the full period's data is available.
+    //
+    // #1079 — this must be the only early-return gate: an earlier `now >
+    // endTime` check short-circuited straight to EXPIRED, leaving only the
+    // exact endTime millisecond to ever reach trigger evaluation below.
     if (new Date() < policy.endTime) {
       this.logger.log(
         `Policy ${policyId} endTime (${policy.endTime.toISOString()}) not yet reached — deferring trigger evaluation`,

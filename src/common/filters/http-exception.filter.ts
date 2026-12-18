@@ -26,6 +26,9 @@ interface PrismaMapping {
 export class GlobalExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(GlobalExceptionFilter.name);
 
+  // #1026 — on any status, including 5xx, only method/path/status/stack are
+  // ever passed to the logger below; request headers (Authorization,
+  // x-wallet-signature) and the raw request body are never logged here.
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const res = ctx.getResponse<Response>();
